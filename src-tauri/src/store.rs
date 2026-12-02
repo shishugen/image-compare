@@ -508,6 +508,11 @@ pub struct Preferences {
     /// 老 prefs.json 没这一项时 `#[serde(default)]` 补成空表，不报错
     #[serde(default)]
     pub sort_plans: Vec<serde_json::Value>,
+    /// 截图快捷键（Tauri accelerator 写法，如 `CommandOrControl+Shift+A`）。
+    /// 校验与注册都在 shot::set_shot_hotkey，这一层只管原样存取；
+    /// 空串（老 prefs.json / 手改坏）在读时补回出厂键，见 normalize
+    #[serde(default)]
+    pub shot_hotkey: String,
 }
 
 fn default_sync() -> bool {
@@ -557,6 +562,7 @@ impl Default for Preferences {
             inbox_layout: INBOX_LAYOUT_DEFAULT.into(),
             heartbeat_ms: HEARTBEAT_DEFAULT,
             sort_plans: Vec::new(),
+            shot_hotkey: crate::shot::DEFAULT_HOTKEY.into(),
         }
     }
 }
@@ -587,6 +593,11 @@ impl Preferences {
         // 设在这儿的值是「读到的」口径，set_prefs 那边还有一份显式拒绝
         if !HEARTBEAT_OPTIONS.contains(&self.heartbeat_ms) {
             self.heartbeat_ms = HEARTBEAT_DEFAULT;
+        }
+        // 快捷键留空会让「注册」那一步直接失败，表现是截图功能整条不见了。
+        // 这里只补空值，不校验语法（语法要问插件，store 层不该依赖它）
+        if self.shot_hotkey.trim().is_empty() {
+            self.shot_hotkey = crate::shot::DEFAULT_HOTKEY.to_string();
         }
     }
 }

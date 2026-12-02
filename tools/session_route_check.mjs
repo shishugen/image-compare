@@ -196,6 +196,12 @@ globalThis.document = {
   body,
   getElementById: byId,
   createElement: mkEl,
+  // 聊天气泡 linkify 用 createTextNode 拼正文（不用 innerHTML，防对端文本注入）
+  createTextNode: (s) => {
+    const n = mkEl("#text");
+    n.textContent = String(s ?? "");
+    return n;
+  },
   querySelectorAll: () => [],
   execCommand: () => false,
   addEventListener: () => {},
@@ -402,12 +408,14 @@ const DEFAULT_INBOX = "/本机数据目录/inbox";
 let pickAnswer = null;
 const plays = []; // 试听被点了几次
 const revealed = []; // reveal_in_folder 收到过哪些路径
+const readFailPaths = new Set(); // 用例可指定哪些路径读盘失败（模拟文件被移走）
 window.__TAURI__.core.invoke = async (cmd, args = {}) => {
   calls.push([cmd, args]);
   switch (cmd) {
     case "net_status":
       return statusPayload();
     case "read_image":
+      if (readFailPaths.has(args.path)) throw new Error("文件不存在或不是普通文件");
       // 缩略图与放大层吃的是同一份 data URL（不二次读盘）；像素尺寸由用例直接盖在
       // lightbox-img 上，桩里不做真解码
       return { path: args.path, data_url: `data:image/jpeg;base64,${Buffer.from(args.path).length}` };
@@ -1726,7 +1734,8 @@ function fireWin(type, extra = {}) {
   const ev = { type, preventDefault() {}, stopPropagation() {}, ...extra };
   for (const [t, fn] of winListeners) if (t === type) fn(ev);
 }
-const lbKey = (key, tagName = "DIV") => fireWin("keydown", { key, target: { tagName } });
+const lbKey = (key, tagName = "DIV", shiftKey = false) =>
+  fireWin("keydown", { key, shiftKey, target: { tagName } });
 const lbWheel = (deltaY, cx, cy) => LB().dispatchEvent({ type: "wheel", deltaY, clientX: cx, clientY: cy, preventDefault() {} });
 const lbDbl = (cx, cy) => lbImg.dispatchEvent({ type: "dblclick", clientX: cx, clientY: cy, preventDefault() {} });
 const lbDown = (cx, cy) => lbImg.dispatchEvent({ type: "mousedown", clientX: cx, clientY: cy, preventDefault() {} });
@@ -4067,6 +4076,219 @@ check(
   "列表的样式不是空气（行 / 编辑框 / 空态三类都在 style.css 里）",
   [".peer-list", ".peer-row", ".peer-rename", ".peer-empty"].every((c) => css.includes(c)),
   [".peer-list", ".peer-row", ".peer-rename", ".peer-empty"].filter((c) => !css.includes(c)).join(",") || "都在"
+);
+
+/* ---- 聊天正文里的网址：点一下用系统浏览器打开 ---- */
+const rustLibSrc = readFileSync(join(here, "..", "src-tauri", "src", "lib.rs"), "utf8");
+const openUrlRust = rustNet.slice(rustNet.indexOf("pub fn open_url"), rustNet.indexOf("pub fn open_url") + 1400);
+check(
+  "open_url 进了 Rust 命令表，且只放行 http/https（对端发来的 file:// 之类不交系统）",
+  rustLibSrc.includes("net::open_url,") &&
+    openUrlRust.includes("pub fn open_url(url: String)") &&
+    openUrlRust.includes('lower.starts_with("http://")') &&
+    openUrlRust.includes('lower.starts_with("https://")') &&
+    !/Command::new\("(sh|cmd|bash)"\)/.test(openUrlRust)
+);
+check(
+  "前端 openUrl 同样粗筛 http/https、走 invoke 而不是 window.open（CSP 不放行外链）",
+  apiJs.includes("export async function openUrl(raw)") &&
+    apiJs.includes("/^https?:\\/\\/\\S+$/i") &&
+    apiJs.includes('invoke("open_url", { url })') &&
+    !/window\.open\s*\(/.test(apiJs) // 注释里写了「不自己 window.open」，别把注释当调用
+);
+check(
+  "网址可点但不用 innerHTML 拼对端文本（一条 <img onerror> 就能在 WebView 里跑），链接是 createElement<a>",
+  xferJs.includes("function renderMsgText(node, text)") &&
+    xferJs.includes('document.createElement("a")') &&
+    fnBody("renderMsgText").includes("document.createTextNode(") &&
+    !fnBody("renderMsgText").includes("innerHTML") &&
+    fnBody("renderMsgText").includes("ev.preventDefault()") &&
+    fnBody("renderMsgText").includes("openUrl(url)")
+);
+check(
+  "文字气泡与兜底正文都走 linkify；中文标点断链接，不把两条网址粘成一个",
+  (xferJs.match(/renderMsgText\(body, /g) || []).length >= 2 &&
+    xferJs.includes('const MSG_URL_RE = /https?:') &&
+    xferJs.includes("》，。；：！？、") &&
+    xferJs.includes("  openUrl,")
+);
+check(
+  "聊天链接样式两边都在（JS 挂 class、CSS 给下划线与手型）",
+  xferJs.includes('a.className = "msg-link"') && css.includes(".msg-link {")
+);
+check(
+  "长链接只显示一行、中间省略：短化按码点切（中文/emoji 不切半截），href 与 title 仍留全文",
+  xferJs.includes("const MSG_LINK_SOFT_MAX = 80") &&
+    xferJs.includes("const MSG_LINK_HEAD = 50") &&
+    xferJs.includes("const MSG_LINK_TAIL = 30") &&
+    fnBody("shortMsgUrl").includes("Array.from(") &&
+    fnBody("shortMsgUrl").includes('"…"') &&
+    xferJs.includes("a.textContent = shortMsgUrl(url)") &&
+    xferJs.includes("a.href = url;") &&
+    xferJs.includes("    a.title = url +") &&
+    (() => {
+      const at = css.indexOf("\n.msg-link {"); // 行首精确匹配，别撞上 .msg-link-row .msg-link {
+      const block = at < 0 ? "" : css.slice(at, css.indexOf("}", at));
+      return /white-space: nowrap;/.test(block) && /text-overflow: ellipsis;/.test(block);
+    })()
+);
+check(
+  "被缩的链接才有「显示全部」：按钮在 <a> 外面（点它不会开链接），点了就地展开再点收回",
+  /Array\.from\(url\)\.length > MSG_LINK_SOFT_MAX/.test(xferJs) &&
+    xferJs.includes('more.className = "link-btn msg-link-more"') &&
+    xferJs.includes('more.textContent = "显示全部"') &&
+    xferJs.includes("a.classList.toggle(\"is-expanded\", expanded)") &&
+    xferJs.includes('more.textContent = expanded ? "收起" : "显示全部"') &&
+    xferJs.indexOf("row.appendChild(a);") < xferJs.indexOf("row.appendChild(more);") &&
+    xferJs.includes("node.appendChild(row);") &&
+    xferJs.includes("} else {\n      node.appendChild(a); // 短链接照旧内联在正文里") &&
+    /\.msg-link-row\s*\{[^}]*display: flex;/s.test(css) &&
+    /\.msg-link-row \.msg-link\s*\{[^}]*flex: 1 1 auto;/s.test(css) &&
+    /\.msg-link-more\s*\{[^}]*flex: 0 0 auto;/s.test(css) &&
+    /\.msg-link\.is-expanded\s*\{[^}]*white-space: pre-wrap;/s.test(css)
+);
+check(
+  "「显示全部」跟链接不同色：按钮次要灰、悬停才转蓝（不再跟链接撞色）",
+  (() => {
+    const at = css.indexOf("\n.msg-link-more {");
+    const block = at < 0 ? "" : css.slice(at, css.indexOf("}", at));
+    return /color: var\(--text-dim\);/.test(block) && !/color: var\(--accent\);/.test(block);
+  })() &&
+    /\.msg-link-more:hover\s*\{[^}]*color: var\(--accent\);/s.test(css)
+);
+
+check(
+  "翻页条在图片正下方居中（不在右上控件条里）：按钮/计数 id 在 HTML，.lb-nav 居中且灰掉到头",
+  html.includes('id="lightbox-prev"') &&
+    html.includes('id="lightbox-next"') &&
+    html.includes('id="lightbox-pos"') &&
+    html.indexOf('id="lightbox-nav"') > html.indexOf('id="lightbox-img"') &&
+    html.indexOf('id="lightbox-nav"') < html.indexOf('id="lightbox-cap"') &&
+    html.slice(html.indexOf('id="lightbox-tools"'), html.indexOf('id="lightbox-img"')).indexOf("lightbox-prev") < 0 &&
+    /\.lb-nav\s*\{[^}]*justify-content: center;/s.test(css) &&
+    /\.lb-nav \.lb-pos\s*\{[^}]*min-width:/s.test(css) &&
+    /\.lb-nav \.btn:disabled\s*\{[^}]*opacity:/s.test(css)
+);
+check(
+  "翻图候选按气泡在流里的顺序取（不是 Map 顺序），撤回/非图/超大图不混进来",
+  /function lbImageRecs\(\)/.test(xferSrc) &&
+    /Array\.from\(ui\.stream\.children\)/.test(xferSrc) &&
+    /node\?\.dataset\?\.id/.test(xferSrc) &&
+    /rec\.kind === "file"/.test(xferSrc) &&
+    /IMAGE_EXT\.test\(rec\.name \|\| ""\)/.test(xferSrc) &&
+    /classList\.contains\("is-recalled"\)/.test(xferSrc) &&
+    /\(rec\.size \|\| 0\) <= PREVIEW_HARD_MAX/.test(xferSrc)
+);
+check(
+  "翻图走缓存/现读，连点或关层时旧读取作废；每张重开都回适应、更新计数与按钮边界",
+  /async function lbStepImage\(dir\)/.test(xferSrc) &&
+    /imgCache\.get\(rec\.path\)\?\.data_url/.test(xferSrc) &&
+    /invoke\("read_image", \{ path: rec\.path \}\)/.test(xferSrc) &&
+    /lightboxNavSeq/.test(xferSrc) &&
+    /lbSyncNav\(\)/.test(xferSrc) &&
+    /ui\.lightboxPrev\.disabled = total < 2 \|\| at <= 0/.test(xferSrc) &&
+    /ui\.lightboxNext\.disabled = total < 2 \|\| at < 0 \|\| at >= total - 1/.test(xferSrc) &&
+    /openLightbox\(dataUrl, rec\.name, rec\.path, rec\)/.test(xferSrc)
+);
+check(
+  "左右键：多图翻页、单图仍平移，Shift+左右强制平移（老口径不丢）",
+  /k === "arrowleft" \|\| k === "arrowright"/.test(xferSrc) &&
+    /ev\.shiftKey \|\| lightboxImages\.length < 2\) lbPan\(dir \* LB_PAN_KEY, 0\)/.test(xferSrc) &&
+    /else lbStepImage\(dir\)/.test(xferSrc) &&
+    /lightboxPrev\.addEventListener\("click", \(\) => lbStepImage\(-1\)\)/.test(xferSrc) &&
+    /lightboxNext\.addEventListener\("click", \(\) => lbStepImage\(1\)\)/.test(xferSrc)
+);
+
+/* 行为：三张图，点开中间那张，左右翻看 */
+{
+  // 当前焦点就在 A；用最新的时间戳推三张进去，一定落在首屏那一页
+  const ids = [
+    push("A", at(0, 18, 1), { dir: "out", kind: "file", text: "", name: "第1张.png", path: "/tmp/n1.png", size: 1024 }),
+    push("A", at(0, 18, 2), { dir: "out", kind: "file", text: "", name: "第2张.png", path: "/tmp/n2.png", size: 1024 }),
+    push("A", at(0, 18, 3), { dir: "out", kind: "file", text: "", name: "第3张.png", path: "/tmp/n3.png", size: 1024 }),
+  ];
+  // 重新拉一遍历史把新三张铺进流里：同一会话再点不会重绘，先切到 C 再切回 A
+  click(rowOf("C"));
+  await settle();
+  click(rowOf("A"));
+  await settle();
+  const b2 = bubbles().find((b) => b.dataset.id === ids[1]);
+  const t2 = b2 && b2.querySelectorAll(".thumb-box")[0];
+  check("翻图夹具：三张图都在当前会话且缩略图已就绪", !!t2 && t2.classSet.has("thumb-ready"));
+  click(t2);
+  await settle();
+  const cap = () => byId("lightbox-cap").text;
+  const pos = () => byId("lightbox-pos").text;
+  // 会话 A 里本来还有别的图，所以序号不是写死的 2/3；从 UI 读回实际位置
+  const mPos = /^(\d+) \/ (\d+)$/.exec(pos());
+  const at2 = mPos ? Number(mPos[1]) : -1;
+  const total = mPos ? Number(mPos[2]) : -1;
+  check("点开中间那张：计数落在流里的位置、上一张下一张都能点", cap().includes("第2张.png") && at2 >= 1 && at2 < total && total >= 3 &&
+    byId("lightbox-prev").disabled === false && byId("lightbox-next").disabled === false, `${cap()} ${pos()}`);
+  click(byId("lightbox-next"));
+  await settle();
+  check("下一张翻到第3张，计数跟着变", cap().includes("第3张.png") && pos() === `${at2 + 1} / ${total}` &&
+    byId("lightbox-next").disabled === (at2 + 1 === total), `${cap()} ${pos()}`);
+  click(byId("lightbox-prev"));
+  await settle();
+  click(byId("lightbox-prev"));
+  await settle();
+  check("连点上一张能翻到第1张，计数回退；到头时上一张灰掉（这里还有更早的图所以仍可点）", cap().includes("第1张.png") &&
+    pos() === `${at2 - 1} / ${total}` && byId("lightbox-prev").disabled === (at2 - 1 === 1), `${cap()} ${pos()}`);
+  // 一路翻到真正的第一张，验证边界
+  for (let i = 0; i < total; i++) { click(byId("lightbox-prev")); await settle(); }
+  check("翻到头：停在第 1 张、上一张灰掉", pos() === `1 / ${total}` && byId("lightbox-prev").disabled === true, pos());
+  click(byId("lightbox-next"));
+  await settle();
+  // 每张都回「适应」：放大后再翻不能带着上一张的倍率
+  lbKey("=");
+  check("翻图前先放大一档", lbPct() !== "25%", lbPct());
+  click(byId("lightbox-next"));
+  await settle();
+  check("翻页后倍率回适应，不继承上一张的缩放", lbPct() === "25%" && lbTf().raw === "", lbPct());
+  // 左右键翻图（多图），Shift+左右仍是平移
+  const capBeforeKey = cap();
+  const posBeforeKey = pos();
+  lbKey("ArrowRight");
+  await settle();
+  check("多图时 → 翻下一张（计数 +1、说明换了图）", cap() !== capBeforeKey &&
+    Number(/^(\d+)/.exec(pos())?.[1]) === Number(/^(\d+)/.exec(posBeforeKey)?.[1]) + 1, `${capBeforeKey} ${posBeforeKey} → ${cap()} ${pos()}`);
+  const beforePan = lbTf().x;
+  lbKey("ArrowRight", "DIV", true);
+  check("Shift+→ 仍然平移", Math.abs(lbTf().x - (beforePan + 40)) < 1e-9, lbTf().raw);
+  click(byId("lightbox-close"));
+  check("关层清掉计数与候选", byId("lightbox-pos").text === "" && byId("lightbox-next").disabled === true);
+
+  // 失效图：把第2张设成读不出来，从第1张点下一张要直接跳到第3张，不卡住
+  readFailPaths.add("/tmp/n2.png");
+  api.imgCache.delete("/tmp/n2.png");
+  const b1 = bubbles().find((b) => b.dataset.id === ids[0]);
+  click(b1 && b1.querySelectorAll(".thumb-box")[0]);
+  await settle();
+  check("失效夹具：重开第1张正常", cap().includes("第1张.png"), cap());
+  click(byId("lightbox-next"));
+  await settle();
+  check("下一张读不出来时自动跳过、直接到第3张（不卡在第1张）", cap().includes("第3张.png") &&
+    !cap().includes("第2张.png"), cap());
+  const afterSkip = /^(\d+) \/ (\d+)$/.exec(pos());
+  check("跳过后计数少一张", !!afterSkip && Number(afterSkip[2]) === total - 1, pos());
+  const readCalls = calls.filter(([c, a]) => c === "read_image" && a.path === "/tmp/n2.png").length;
+  click(byId("lightbox-next"));
+  await settle();
+  check("坏图不再被重试（不会每次翻到都卡一下）", calls.filter(([c, a]) => c === "read_image" && a.path === "/tmp/n2.png").length === readCalls);
+  readFailPaths.clear();
+}
+
+check(
+  "翻到失效图片不卡住：坏路径从候选里摘掉、继续朝同方向找，最后只提示一次",
+  /const lightboxBadPaths = new Set\(\)/.test(xferSrc) &&
+    /!lightboxBadPaths\.has\(rec\.path\)/.test(xferSrc) &&
+    /while \(seq === lightboxNavSeq && !ui\.lightbox\.hidden\)/.test(xferSrc) &&
+    /lightboxBadPaths\.add\(rec\.path\)/.test(xferSrc) &&
+    /lightboxImages = lbImageRecs\(\);/.test(xferSrc) &&
+    /if \(skipped\) toast\(`已跳过 \$\{skipped\} 张读不出的图片/m.test(xferSrc) &&
+    /lightboxBadPaths\.delete\(p\)/.test(xferSrc) &&
+    !/catch \(err\) \{[\s\S]{0,300}?toast\(errText\(err\) \|\| "这张图读不出来/m.test(xferSrc)
 );
 
 console.log(failed ? `\n${failed} 项未通过` : "\n全部通过");

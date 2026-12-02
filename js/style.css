@@ -463,6 +463,10 @@ body.is-strip-drag {
 .stage {
   flex: 1 1 auto;
   display: flex;
+  /* 必须收掉 min-width：flex 子项默认 min-width:auto，窗格底部长文件名是 nowrap，
+     一条几百字的提示词文件名会把 stage 的最小尺寸顶到上千像素 —— 窗格直接宽出窗口，
+     图按超出后的宽度居中，看着就是「偏右」（实测窗口 1291、窗格却 1464，偏出 325px） */
+  min-width: 0;
   min-height: 0;
   background: var(--bg);
 }
@@ -632,6 +636,9 @@ body.is-strip-drag {
   line-height: 19px;
   padding: 0 8px;
   font-size: 11px;
+  /* flex 子项默认 min-width:auto，超长文件名会顶住收缩，把窗格撑宽
+     （窗格一宽，图按更宽的容器居中，看着就偏右）。收掉这层再省略 */
+  min-width: 0;
   /* 信息行同样单行省略（title 里留着全名），长名字不撑破窗宽 */
   overflow: hidden;
   text-overflow: ellipsis;
@@ -797,7 +804,10 @@ body.layout-4 .stage .only-multi {
   display: flex;
 }
 
-/* 只有 4 图是网格；1/2 图都是 flex 横向（单图下 A 独占，自然铺满） */
+/* 四图与两图同一套：等分网格。两图以前是可拖分隔条，拖偏后一边倒、
+   配合同步还会把另一窗的图推出视野（看着像「只剩一张」）；
+   改成 1fr 1fr 后窗宽永远等分，pane 上残留的 inline flex 也被 grid 忽略，
+   跟四图的表现完全一致。单图仍是 A 独占的横向 flex。 */
 body.layout-4 .stage {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -806,17 +816,28 @@ body.layout-4 .stage {
   padding: 6px;
 }
 
+body.layout-2 .stage {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  padding: 6px;
+}
+
 /* 网格下单图与两图共用的那几条限制 */
 body.layout-2 .pane,
 body.layout-4 .pane {
   min-height: 0;
+  min-width: 0;
 }
 
+body.layout-2 .pane,
 body.layout-4 .pane {
   flex: none;
 }
 
-/* 非两图布局下分隔条无用：网格下等分两列会占一个格子，单图下只剩一个窗更没什么可拖 */
+/* 两图改成等分网格后，分隔条不再参与布局（它是 stage 的直接子项，
+   不藏起来会占掉网格的一格）。非两图布局同样用不到。 */
+body.layout-2 .splitter,
 body:not(.layout-2) .splitter {
   display: none;
 }
@@ -1898,6 +1919,60 @@ textarea,
   word-break: break-word;
 }
 
+/* 聊天正文里的网址：点一下走 Rust 交给系统浏览器，不在 WebView 里跳。
+   JS 已经把长链接缩成头尾两段；这里再钳一道：窄气泡里也只占一行，
+   真放不下就省略号兜底，全文在 title 里悬停看 */
+/* 长链接独占一行：链接吃掉剩余宽度，「显示全部」顶到气泡右边 */
+.msg-link-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.msg-link-row .msg-link {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.msg-link {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  cursor: pointer;
+}
+
+.msg-link:hover {
+  filter: brightness(1.15);
+}
+
+/* 点「显示全部」后就地展开：放开单行钳制，让全文在气泡里折行 */
+.msg-link.is-expanded {
+  display: inline;
+  max-width: none;
+  overflow: visible;
+  white-space: pre-wrap;
+  word-break: break-all;
+  vertical-align: baseline;
+}
+
+/* 展开按钮：靠这一行右端、小一号。颜色跟链接分开——
+   链接是蓝的（能点开），这个是次要灰（只是展开），悬停才转蓝提示可点 */
+.msg-link-more {
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.msg-link-more:hover {
+  color: var(--accent);
+}
+
 .file-head {
   display: flex;
   align-items: center;
@@ -2402,6 +2477,38 @@ textarea,
   font-variant-numeric: tabular-nums;
 }
 
+/* 翻图条：图片正下方居中，按钮做大一点好点（截图反馈：别挤在右上控件条里） */
+.lb-nav {
+  /* 平铺时整屏是画布（z-index 1），翻图条要压在它上面 */
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+}
+
+.lb-nav .btn-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  font-size: 22px;
+}
+
+.lb-nav .lb-pos {
+  min-width: 68px;
+  text-align: center;
+  color: var(--text);
+  font-size: 15px;
+  font-variant-numeric: tabular-nums;
+}
+
+.lb-tools .btn:disabled,
+.lb-nav .btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
 .lb-txt {
   padding: 0 8px;
   font-size: 12px;
@@ -2885,4 +2992,26 @@ textarea,
 /* 从未命中任何规则的行：没有目标夹，不可点击参与（否则会拿空落点去执行） */
 .sort-row.is-fixed {
   cursor: default;
+}
+
+/* ---------- 截图快捷键录制框 ----------
+   只读输入框：点一下进入录制态，按下组合键就存。录制态用强调色描边，
+   否则用户会以为这是个可以手打文字的普通输入框（手打出来的写法插件不认） */
+.hotkey-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.5px;
+  text-align: center;
+  cursor: pointer;
+}
+
+.hotkey-input.is-recording {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(76, 141, 255, 0.25);
+  color: #fff;
+  background: #1e2531;
+}
+
+/* 录进去了就正常显示，别让人一直以为还在录 */
+.hotkey-input.is-recording::placeholder {
+  color: #9fc1ff;
 }

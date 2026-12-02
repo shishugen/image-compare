@@ -9,3 +9,6 @@ tools/*/target
 src-tauri/icons/ios
 src-tauri/icons/android
 .DS_Store
+
+# 本机的工作记录，不是源码
+.workbuddy/

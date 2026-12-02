@@ -30,10 +30,12 @@ import {
   noteViewSeen,
   onViewChange,
   openInCompare,
+  openUrl,
   registerDropHandler,
   registerDropHoverHandler,
   registerPasteTextHandler,
   setStatus,
+  setView,
   takePendingSend,
   toast,
 } from "./api.js";
@@ -84,6 +86,11 @@ const ui = {
   btnInboxClean: el("btn-inbox-clean"),
   // 在线探测（心跳节拍）
   heartbeatSel: el("inp-heartbeat"),
+  // 截图（快捷键录制 / 恢复默认 / 立即截一张；截图窗与钉图是另外的页面）
+  shotHotkey: el("inp-shot-hotkey"),
+  btnShotHotkeyReset: el("btn-shot-hotkey-reset"),
+  btnShotNow: el("btn-shot-now"),
+  btnShot: el("btn-shot"),
   dropHint: el("xfer-drop-hint"),
   dropText: el("xfer-drop-text"),
   // 待发送区（选好/拖进来的东西先摆在这里，点发送才发）
@@ -145,6 +152,9 @@ const ui = {
   lightboxImg: el("lightbox-img"),
   lightboxCap: el("lightbox-cap"),
   lightboxClose: el("lightbox-close"),
+  lightboxPrev: el("lightbox-prev"),
+  lightboxNext: el("lightbox-next"),
+  lightboxPos: el("lightbox-pos"),
   lightboxIn: el("lightbox-in"),
   lightboxOut: el("lightbox-out"),
   lightboxFit: el("lightbox-fit"),
@@ -1740,6 +1750,85 @@ function escapeHtml(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 }
 
+/**
+ * 聊天正文：网址单独做成可点链接，点一下交给系统浏览器。
+ *
+ * 文本来自对端，绝不用 innerHTML 拼（一条 `<img onerror>` 就能在 WebView 里跑起来）；
+ * 用 createTextNode + createElement<a> 一段段搭，URL 只作为 href 赋值。
+ * 只认 http/https，末尾常见的中英文标点不算进网址（句号、逗号、右括号、引号）。
+ */
+const MSG_URL_RE = /https?:\/\/[^\s<>"'（）【】《》，。；：！？、]+/gi;
+const MSG_URL_TAIL = /[.,;:!?)）\]】》"']+$/;
+
+/** 超过这个长度才缩：按 Unicode 码点数，中文/emoji 不会被切半截。
+ *  头尾合计显示 80 字，剩下中间那截才用「显示全部」兜 */
+const MSG_LINK_SOFT_MAX = 80;
+const MSG_LINK_HEAD = 50;
+const MSG_LINK_TAIL = 30;
+
+function shortMsgUrl(url) {
+  const s = String(url ?? "");
+  const chars = Array.from(s);
+  if (chars.length <= MSG_LINK_SOFT_MAX) return s;
+  return chars.slice(0, MSG_LINK_HEAD).join("") + "…" + chars.slice(-MSG_LINK_TAIL).join("");
+}
+
+function renderMsgText(node, text) {
+  const s = String(text ?? "");
+  node.textContent = "";
+  let last = 0;
+  MSG_URL_RE.lastIndex = 0;
+  let m;
+  while ((m = MSG_URL_RE.exec(s))) {
+    let url = m[0];
+    const tail = url.match(MSG_URL_TAIL);
+    if (tail) url = url.slice(0, -tail[0].length);
+    if (!/^https?:\/\/\S+$/i.test(url)) continue; // 只剩个协议头，别做成空链接
+    const start = m.index;
+    const end = start + url.length;
+    if (start > last) node.appendChild(document.createTextNode(s.slice(last, start)));
+    const a = document.createElement("a");
+    a.className = "msg-link";
+    a.href = url; // 点击仍用完整网址
+    a.textContent = shortMsgUrl(url); // 长的只显示头尾，中间省略
+    a.title = url + "\n点一下在浏览器打开"; // 悬停看全文（原生 tooltip 会换行）
+    a.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      openUrl(url);
+    });
+    // 被缩过的才给「显示全部」：整行做成 flex，链接吃掉剩余宽度、按钮靠气泡右边。
+    // 按钮独立在 <a> 外面，点它不会顺手打开链接。
+    if (Array.from(url).length > MSG_LINK_SOFT_MAX) {
+      const row = document.createElement("span");
+      row.className = "msg-link-row";
+      row.appendChild(a);
+
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "link-btn msg-link-more";
+      more.textContent = "显示全部";
+      let expanded = false;
+      more.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        expanded = !expanded;
+        a.textContent = expanded ? url : shortMsgUrl(url);
+        a.classList.toggle("is-expanded", expanded);
+        more.textContent = expanded ? "收起" : "显示全部";
+      });
+      row.appendChild(more);
+      node.appendChild(row);
+    } else {
+      node.appendChild(a); // 短链接照旧内联在正文里
+    }
+    last = end;
+    // 正则从 m.index + m[0].length 继续，被裁掉的尾巴留给下一段文本
+    MSG_URL_RE.lastIndex = end;
+  }
+  if (last < s.length) node.appendChild(document.createTextNode(s.slice(last)));
+}
+
 /** 气泡骨架：文字气泡只有正文，文件/文件夹气泡带名称、大小、进度条与操作 */
 function buildBubble(m) {
   const wrap = document.createElement("div");
@@ -1779,7 +1868,7 @@ function buildBubble(m) {
   if (m.kind === "text") {
     const body = document.createElement("div");
     body.className = "msg-text";
-    body.textContent = m.text || "";
+    renderMsgText(body, m.text || "");
     bubble.appendChild(body);
     bubble.appendChild(
       actions([
@@ -1823,7 +1912,7 @@ function buildBubble(m) {
   } else {
     const body = document.createElement("div");
     body.className = "msg-text";
-    body.textContent = m.text || m.name || "";
+    renderMsgText(body, m.text || m.name || "");
     bubble.appendChild(body);
   }
   return rec;
@@ -1881,6 +1970,14 @@ function attachActions(rec, m) {
 let lightboxPath = null;
 /** 当前那张图的 data URL：田字平铺拿它当 background-image（与单张同一份数据，不二次读盘） */
 let lightboxSrc = null;
+/** 上一张/下一张的候选：当前对话框里已铺出来的图片气泡（按流里从上到下的顺序） */
+let lightboxImages = [];
+/** 当前是候选里的第几张（从 0 起；-1 = 这张不在候选里，比如还没落盘的图） */
+let lightboxIndex = -1;
+/** 连点或切图时让旧的异步读取作废，别让先点开的那张后画回来 */
+let lightboxNavSeq = 0;
+/** 翻图时读盘失败（文件被移走/删除）的路径：当场从候选里摘掉，免得每次翻到都卡在它上面 */
+const lightboxBadPaths = new Set();
 
 /** 只有带本机路径的图片才出预览；接收中的占位气泡没 path，等 xfer-done 补上再调一次 */
 function attachThumb(rec, m) {
@@ -1957,12 +2054,52 @@ function paintThumb(rec, dataUrl) {
   else img.addEventListener("load", settle, { once: true });
   rec.thumbBox.appendChild(img);
   settle();
-  rec.thumbBox.addEventListener("click", () => openLightbox(dataUrl, rec.name, rec.path));
+  rec.thumbBox.addEventListener("click", () => openLightbox(dataUrl, rec.name, rec.path, rec));
 }
 
-function openLightbox(dataUrl, name, p) {
+/**
+ * 当前对话框里能翻的图片气泡：按气泡在流里的顺序（不是 Map 的插入顺序——
+ * 往前补历史是新气泡插到前面，Map 会把它们排在尾上）。只算带本机路径的
+ * 图片文件，撤回的那条不算；超硬上限的当初就没给预览，也不混进来。
+ */
+function lbImageRecs() {
+  const s = cur();
+  const order = Array.from(ui.stream.children);
+  return order
+    .map((node) => {
+      const id = node?.dataset?.id || null;
+      return id ? s.bubbles.get(id) || null : null;
+    })
+    .filter(
+      (rec) =>
+        rec &&
+        rec.kind === "file" &&
+        rec.path &&
+        IMAGE_EXT.test(rec.name || "") &&
+        (rec.size || 0) <= PREVIEW_HARD_MAX &&
+        !rec.el.classList.contains("is-recalled") &&
+        !lightboxBadPaths.has(rec.path)
+    );
+}
+
+/** 刷新翻页按钮与「第几张 / 共几张」；只有一张时两个按钮都灰掉 */
+function lbSyncNav() {
+  const total = lightboxImages.length;
+  const at = lightboxIndex;
+  if (ui.lightboxPrev) ui.lightboxPrev.disabled = total < 2 || at <= 0;
+  if (ui.lightboxNext) ui.lightboxNext.disabled = total < 2 || at < 0 || at >= total - 1;
+  if (ui.lightboxPos) ui.lightboxPos.textContent = at < 0 || total < 2 ? "" : `${at + 1} / ${total}`;
+}
+
+function openLightbox(dataUrl, name, p, rec = null) {
+  lightboxNavSeq++; // 上一张的异步读取作废
+  // 手动重新点开这张（比如文件修好了）就给它一次重新进入候选的机会
+  if (p) lightboxBadPaths.delete(p);
   lightboxPath = p || null;
   lightboxSrc = dataUrl || null;
+  // 每次打开都重建候选：翻历史期间新图进来了、旧图撤回了，都能当场反映
+  lightboxImages = lbImageRecs();
+  lightboxIndex = rec ? lightboxImages.indexOf(rec) : lightboxImages.findIndex((r) => r.path === p && r.name === name);
   // 放大看过就算真看过：记一条查看历史（带绝对路径才记，聊天气泡里那张没落盘的没得记）。
   // 只落盘不重排：侧栏在对比视图里，这会儿看不见；不 await，不能卡住放大这一下
   if (lightboxPath) noteViewSeen(lightboxPath);
@@ -1970,14 +2107,67 @@ function openLightbox(dataUrl, name, p) {
   ui.lightboxImg.alt = name || "";
   ui.lightboxCap.textContent = [name, p].filter(Boolean).join(" · ");
   ui.lightbox.hidden = false;
+  lbSyncNav();
   // 每次打开都从「适应窗口」开始，不拿上一张的倍率去套这一张
   lbMeasure();
   lbReset();
   lb.touched = false;
 }
 
+/**
+ * 翻到上一张 / 下一张（dir = -1 / +1）。图还没解过就现读一次盘，沿用 imgCache。
+ * 文件被移走是常态（收件目录清过、对端路径变了）：读不出来就当场从候选里摘掉，
+ * 继续朝同方向找下一张，直到找到能显示的或走到头——绝不卡在坏图上让用户反复点。
+ */
+async function lbStepImage(dir) {
+  if (lightboxImages.length < 2 || lightboxIndex < 0) return;
+  const seq = ++lightboxNavSeq;
+  const current = lightboxImages[lightboxIndex];
+  let skipped = 0;
+
+  while (seq === lightboxNavSeq && !ui.lightbox.hidden) {
+    const total = lightboxImages.length;
+    const next = lightboxIndex + dir;
+    if (total < 2 || next < 0 || next >= total) break; // 到头了，按钮这时也该是灰的
+    const rec = lightboxImages[next];
+    let dataUrl = imgCache.get(rec.path)?.data_url;
+    if (!dataUrl) {
+      try {
+        const payload = await invoke("read_image", { path: rec.path });
+        if (seq !== lightboxNavSeq || ui.lightbox.hidden) return;
+        dataUrl = payload.data_url;
+        cacheImgData(payload.path || rec.path, {
+          data_url: dataUrl,
+          size: Number(payload.size) || rec.size || 0,
+        });
+      } catch (err) {
+        if (seq !== lightboxNavSeq || ui.lightbox.hidden) return;
+        // 这张废了：从候选里摘掉再朝同方向试，别把用户摁在原地
+        lightboxBadPaths.add(rec.path);
+        lightboxImages = lbImageRecs();
+        lightboxIndex = current ? lightboxImages.indexOf(current) : -1;
+        if (lightboxIndex < 0) break;
+        skipped++;
+        console.warn(`[xfer] 翻图跳过读不出的图片（已跳过 ${skipped} 张）:`, rec.path, errText(err));
+        continue;
+      }
+    }
+    if (seq !== lightboxNavSeq || ui.lightbox.hidden) return;
+    openLightbox(dataUrl, rec.name, rec.path, rec);
+    if (skipped) toast(`已跳过 ${skipped} 张读不出的图片（文件可能被移走）`);
+    return;
+  }
+  if (skipped && seq === lightboxNavSeq && !ui.lightbox.hidden) {
+    toast(`朝这个方向已跳过 ${skipped} 张读不出的图片，没有更多能看的了`);
+  }
+}
+
 function closeLightbox() {
+  lightboxNavSeq++; // 关层后任何在途的翻图读取都作废
   lightboxPath = null;
+  lightboxImages = [];
+  lightboxIndex = -1;
+  lbSyncNav(); // 关层也把计数清掉、按钮灰掉（下次打开才不会留着上一轮的 3 / 5）
   // 层都关了，菜单不能留在屏上指着空气
   closeLbMenu();
   if (ui.lightbox.hidden) return;
@@ -3099,6 +3289,7 @@ async function refreshRecvPrefs() {
     if (p && typeof p.notify === "boolean") paintNotifySwitch(p.notify);
     if (p && typeof p.copy_sound === "boolean") paintCopySoundSwitch(p.copy_sound);
     if (p && typeof p.heartbeat_ms === "number") paintHeartbeat(p.heartbeat_ms);
+    if (p && typeof p.shot_hotkey === "string") paintShotHotkey(p.shot_hotkey);
   } catch (_) {
     /* 非 Tauri 环境（自检桩）保持 HTML 初始态 */
   }
@@ -3119,6 +3310,167 @@ async function saveRecvPrefs(patch, okText) {
     toast(errText(err), "error");
     return false;
   }
+}
+
+
+/* --------------------------------------------------------------------------
+ * 截图
+ *
+ * 截图本身全在另一个窗口（`shot.html`）里完成，这里只管三件事：
+ * 设置页里录快捷键、工具栏那枚「截图」按钮、以及截图窗说「发到聊天」时
+ * 把那张图交给当前会话。
+ * ------------------------------------------------------------------------ */
+
+const IS_MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+
+/** 存的是跨平台写法（CommandOrControl+Shift+A），只有显示才分平台：
+ *  同一份 prefs.json 换到 Windows 上不用改，那边自动显示 Ctrl+Shift+A */
+function prettyHotkey(accel) {
+  if (!accel) return "";
+  const parts = String(accel)
+    .split("+")
+    .filter(Boolean)
+    .map((k) => {
+      if (k === "CommandOrControl" || k === "Command" || k === "Super" || k === "Cmd") {
+        return IS_MAC ? "⌘" : "Ctrl";
+      }
+      if (k === "Control" || k === "Ctrl") return IS_MAC ? "⌃" : "Ctrl";
+      if (k === "Alt" || k === "Option") return IS_MAC ? "⌥" : "Alt";
+      if (k === "Shift") return IS_MAC ? "⇧" : "Shift";
+      return k;
+    });
+  return parts.join(IS_MAC ? "" : "+");
+}
+
+/** 特殊键：用 KeyboardEvent.code 认，不看 key —— 按住 Shift 时 key 会变大写、
+ *  切了输入法时 key 还可能变成别的字符，code 永远是物理键位 */
+const HOTKEY_KEYS = {
+  Space: "Space",
+  Enter: "Enter",
+  Minus: "-",
+  Equal: "=",
+  BracketLeft: "[",
+  BracketRight: "]",
+  Semicolon: ";",
+  Quote: "'",
+  Comma: ",",
+  Period: ".",
+  Slash: "/",
+  Backslash: "\\",
+  Backquote: "`",
+};
+
+/** 一次按键 → accelerator。必须带修饰键：单按一个 A 就全局截屏，
+ *  等于把这台机器上的 A 键废掉。Esc 留给「放弃录制」，也拒掉 */
+function accelFromEvent(ev) {
+  const mods = [];
+  // Mac 上按 ⌘ 就存成 CommandOrControl（跨平台语义）；按 ⌃ 才存 Control
+  if (ev.metaKey) mods.push("CommandOrControl");
+  else if (ev.ctrlKey) mods.push("Control");
+  if (ev.altKey) mods.push("Alt");
+  if (ev.shiftKey) mods.push("Shift");
+  if (!mods.length) return null;
+
+  let key = null;
+  const letter = /^Key([A-Z])$/.exec(ev.code || "");
+  const digit = /^Digit([0-9])$/.exec(ev.code || "");
+  const fn = /^(F([1-9]|1[0-2]))$/.exec(ev.code || "");
+  if (letter) key = letter[1];
+  else if (digit) key = digit[1];
+  else if (fn) key = fn[1];
+  else if (HOTKEY_KEYS[ev.code]) key = HOTKEY_KEYS[ev.code];
+  if (!key) return null;
+  return [...mods, key].join("+");
+}
+
+function paintShotHotkey(accel) {
+  if (!ui.shotHotkey) return;
+  ui.shotHotkey.dataset.accel = accel || "";
+  if (hotkeyRecording) return; // 录制中别把用户正在按的东西盖掉
+  ui.shotHotkey.value = prettyHotkey(accel);
+}
+
+async function saveShotHotkey(accel) {
+  try {
+    // 这条命令会先试注册、注册成功才落盘：改完按不出来是不可能的，
+    // 只可能是「被别的程序占用了」——那就当场把原因说出来
+    const saved = await invoke("set_shot_hotkey", { accel });
+    paintShotHotkey(saved);
+    toast("截图快捷键已改成 " + prettyHotkey(saved));
+  } catch (err) {
+    toast(errText(err), "error");
+    await refreshShotHotkey();
+  }
+}
+
+async function refreshShotHotkey() {
+  try {
+    const p = await invoke("get_prefs");
+    if (p && typeof p.shot_hotkey === "string") paintShotHotkey(p.shot_hotkey);
+  } catch (_) {
+    /* 非 Tauri 环境（自检桩）保持 HTML 初始态 */
+  }
+}
+
+let hotkeyRecording = false;
+
+function startHotkeyRecord() {
+  if (!ui.shotHotkey || hotkeyRecording) return;
+  hotkeyRecording = true;
+  ui.shotHotkey.classList.add("is-recording");
+  ui.shotHotkey.value = "";
+  ui.shotHotkey.placeholder = "按下组合键…（Esc 放弃）";
+  ui.shotHotkey.focus();
+}
+
+function stopHotkeyRecord() {
+  if (!ui.shotHotkey) return;
+  hotkeyRecording = false;
+  ui.shotHotkey.classList.remove("is-recording");
+  ui.shotHotkey.placeholder = "点这里，再按下想要的组合键";
+  ui.shotHotkey.value = prettyHotkey(ui.shotHotkey.dataset.accel || "");
+}
+
+async function onHotkeyKeydown(ev) {
+  if (!hotkeyRecording) return;
+  // 别让 ⌘⇧A 顺带触发主界面的视图切换 / 对比视图快捷键
+  ev.preventDefault();
+  ev.stopPropagation();
+  if (ev.key === "Escape") {
+    stopHotkeyRecord();
+    await refreshShotHotkey();
+    return;
+  }
+  const accel = accelFromEvent(ev);
+  if (!accel) {
+    ui.shotHotkey.placeholder = "要带上 ⌘ / ⌃ / ⌥ / ⇧ 里的至少一个";
+    return;
+  }
+  stopHotkeyRecord();
+  await saveShotHotkey(accel);
+}
+
+async function beginShot() {
+  try {
+    await invoke("shot_begin");
+  } catch (err) {
+    toast(errText(err), "error");
+  }
+}
+
+/** 截图窗点了「发到聊天」：有能发的会话就直接发，没有就摆进待发送区。
+ *  发与不发都以「截图不能白丢」为准 —— 那一下按得很贵 */
+async function sendShotToChat(path) {
+  if (!path || !isTauriRuntime) return;
+  setView("transfer");
+  const sess = state.cur === null ? null : sessionRowOf(state.cur);
+  if (!sess || !sess.bound) {
+    await addAttach([path], { allowNoSession: true });
+    toast("截图已放进待发送区：在左边开一个会话，再点发送", "error");
+    return;
+  }
+  const ok = await runSend(async () => invoke("send_paths", { paths: [path], to: state.cur }));
+  if (ok) toast("截图已发出");
 }
 
 async function chooseInboxDir() {
@@ -3492,6 +3844,8 @@ if (ui.lightbox && ui.lightboxClose) {
     lb.drag = null;
     if (ui.lightbox.classList) ui.lightbox.classList.remove("is-dragging");
   });
+  if (ui.lightboxPrev) ui.lightboxPrev.addEventListener("click", () => lbStepImage(-1));
+  if (ui.lightboxNext) ui.lightboxNext.addEventListener("click", () => lbStepImage(1));
   if (ui.lightboxIn) ui.lightboxIn.addEventListener("click", () => lbStep(LB_STEP_IN));
   if (ui.lightboxOut) ui.lightboxOut.addEventListener("click", () => lbStep(LB_STEP_OUT));
   if (ui.lightboxFit) ui.lightboxFit.addEventListener("click", lbToFit);
@@ -3528,12 +3882,12 @@ if (ui.lightbox && ui.lightboxClose) {
     } else if (k === "t") {
       ev.preventDefault();
       lbSetTiled();
-    } else if (k === "arrowleft") {
+    } else if (k === "arrowleft" || k === "arrowright") {
       ev.preventDefault();
-      lbPan(-LB_PAN_KEY, 0);
-    } else if (k === "arrowright") {
-      ev.preventDefault();
-      lbPan(LB_PAN_KEY, 0);
+      const dir = k === "arrowleft" ? -1 : 1;
+      // 只有一张（或没候选）时左右键照旧平移；多张才翻图，要平移按着 Shift
+      if (ev.shiftKey || lightboxImages.length < 2) lbPan(dir * LB_PAN_KEY, 0);
+      else lbStepImage(dir);
     } else if (k === "arrowup") {
       ev.preventDefault();
       lbPan(0, -LB_PAN_KEY);
@@ -3643,6 +3997,23 @@ if (ui.btnStorageReveal) ui.btnStorageReveal.addEventListener("click", revealInb
 if (ui.btnInboxClean) ui.btnInboxClean.addEventListener("click", cleanInbox);
 if (ui.heartbeatSel) ui.heartbeatSel.addEventListener("change", chooseHeartbeat);
 
+/* 截图：工具栏那枚按钮与设置页里那三个控件 */
+if (ui.btnShot) ui.btnShot.addEventListener("click", beginShot);
+if (ui.btnShotNow) ui.btnShotNow.addEventListener("click", beginShot);
+if (ui.btnShotHotkeyReset) {
+  ui.btnShotHotkeyReset.addEventListener("click", () => saveShotHotkey("Alt+A"));
+}
+if (ui.shotHotkey) {
+  ui.shotHotkey.addEventListener("click", startHotkeyRecord);
+  ui.shotHotkey.addEventListener("keydown", onHotkeyKeydown);
+  // 点了别处就当作放弃这次录制，退回当前真正生效的那个键
+  ui.shotHotkey.addEventListener("blur", () => {
+    if (!hotkeyRecording) return;
+    stopHotkeyRecord();
+    refreshShotHotkey();
+  });
+}
+
 /* 搜索：输入就筛。不加防抖——纯内存遍历几百个气泡，比等防抖窗口更快出结果 */
 if (ui.search) {
   ui.search.addEventListener("input", () => {
@@ -3734,6 +4105,12 @@ listen("xfer-progress", (p) => {
   if (isNearBottom()) scrollBottom();
 });
 listen("xfer-done", (payload) => routeMessage(payload?.message, "xfer-done"));
+// 截图窗的三种回音：发到聊天 / 做完了 / 失败（失败要说出原因，不能只是没反应）
+listen("shot:to-chat", (path) => sendShotToChat(typeof path === "string" ? path : ""));
+listen("shot:done", (text) => {
+  if (typeof text === "string" && text) toast(text);
+});
+listen("shot:error", (msg) => toast(typeof msg === "string" ? msg : "截图失败", "error"));
 
 /* 往前翻页：滚到顶自动补一页，内容不够一屏（滚不动）时靠顶栏点一下。
  * 顺手记下贴底态：用户往上翻看历史就松开贴底（后续图片加载不再顶到底），

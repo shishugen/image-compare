@@ -328,6 +328,27 @@ export async function copyText(text) {
   }
 }
 
+/**
+ * 把网址交给系统默认浏览器打开。
+ * 前端不自己 window.open：CSP 不放行外链，而且消息里的网址来自对端，
+ * scheme 的把关放在 Rust 侧（只认 http/https），这里先做一遍同样的粗筛，
+ * 让纯浏览器调试时不至于抛个看不懂的 IPC 错。
+ */
+export async function openUrl(raw) {
+  const url = String(raw || "").trim();
+  if (!/^https?:\/\/\S+$/i.test(url)) {
+    toast("只支持 http/https 链接", "error");
+    return false;
+  }
+  try {
+    await invoke("open_url", { url });
+    return true;
+  } catch (err) {
+    toast(errText(err) || "打开链接失败", "error");
+    return false;
+  }
+}
+
 /** 把文字交给传输通道：不带 to 参数，后端发给当前会话（不要求先切到传输视图） */
 export async function sendTextToPeer(text) {
   if (!text || !text.trim()) {

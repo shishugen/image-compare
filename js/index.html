@@ -132,7 +132,7 @@
                   <div class="pane-foot" id="st-info-a">A: 未载入</div>
                 </section>
 
-                <div class="splitter" id="splitter" title="拖动调整两窗宽度"><span></span></div>
+                <div class="splitter" id="splitter" title="拖动调整两窗宽度；双击恢复左右等分"><span></span></div>
 
                 <section class="pane only-multi" id="pane-b" data-pane="b">
                   <div class="viewport">
@@ -241,8 +241,9 @@
               <div class="tb-spacer"></div>
 
               <div class="tb-group">
+                <button id="btn-shot" class="btn btn-ghost" title="框选屏幕截一张（默认 ⌥A，在哪都能按；可在「配对设置 → 设置」里改）。截完可复制、保存、发到当前聊天，或钉在桌面">截图</button>
                 <button id="btn-xfer-find" class="btn btn-ghost" title="在所有会话的历史里搜（⌘F）">搜全部会话</button>
-                <button id="btn-xfer-settings" class="btn btn-ghost" title="两页：配对（口令 / 设备发现 / 手动 IP）与设置（本机接收 / 存储 / 在线探测）">配对设置</button>
+                <button id="btn-xfer-settings" class="btn btn-ghost" title="两页：配对（口令 / 设备发现 / 手动 IP）与设置（截图快捷键 / 本机接收 / 存储 / 在线探测）">配对设置</button>
               </div>
             </header>
 
@@ -384,6 +385,31 @@
 
                     <!-- 第二页：本机偏好，全存在同一份 prefs.json 里 -->
                     <div class="set-page" id="xfer-page-prefs" hidden>
+                      <!-- 截图：全局快捷键 + 框选。快捷键存在 prefs.json（shot_hotkey），
+                           改键走独立命令 set_shot_hotkey —— 它要先试注册成功才落盘，
+                           跟 set_prefs 那种「先写再说」的语义不一样 -->
+                      <div class="set-sub">截图</div>
+                      <label class="field">
+                        <span>截图快捷键（在任何程序里都生效）</span>
+                        <input
+                          id="inp-shot-hotkey"
+                          class="input hotkey-input"
+                          readonly
+                          placeholder="点这里，再按下想要的组合键"
+                          title="点一下开始录制，然后按下组合键；Esc 放弃这次修改"
+                        />
+                      </label>
+                      <div class="drawer-acts">
+                        <button id="btn-shot-hotkey-reset" class="btn btn-ghost" title="回到 ⌥A（跟 Mac 版微信截图一致）">恢复默认</button>
+                        <button id="btn-shot-now" class="btn" title="不按快捷键，直接开始框选">立即截一张</button>
+                      </div>
+                      <p class="hint">
+                        按下快捷键整屏会变暗，拖一块区域，然后选：<strong>复制</strong>（粘到微信 / Word 就是图）、
+                        <strong>保存</strong>、<strong>发到聊天</strong>（直接发给当前打开的那个会话）、
+                        <strong>钉在桌面</strong>（变成一个可以拖着走的小浮窗，用来对着改东西）。
+                        第一次用 macOS 会问「屏幕录制」权限，允许之后要重开一次本应用才生效。
+                      </p>
+
                       <!-- 本机接收：这几项与对比视图那几项存在同一份 prefs.json 里，
                            各自只传自己关心的字段（set_prefs 是局部更新），不会互相盖掉 -->
                       <div class="set-sub">本机接收</div>
@@ -664,6 +690,12 @@
       <!-- 田字平铺的画布：用 background repeat 而不是四个 img 拼，因为四个 img 在非整数倍
            缩放的格子之间会被浏览器画出亚像素亮缝，那条缝是渲染造的，反而会被当成图没接上 -->
       <div class="lb-tile" id="lightbox-tile-stage"></div>
+      <!-- 翻页条：图片正下方居中，跟图一起做主视觉；右上控件条只留缩放那几个 -->
+      <div class="lb-nav" id="lightbox-nav">
+        <button class="btn btn-icon" id="lightbox-prev" title="上一张图片（←；Shift+← 平移）">‹</button>
+        <span class="lb-pos" id="lightbox-pos"></span>
+        <button class="btn btn-icon" id="lightbox-next" title="下一张图片（→；Shift+→ 平移）">›</button>
+      </div>
       <div class="lb-cap" id="lightbox-cap"></div>
     </div>
 

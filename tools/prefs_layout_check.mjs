@@ -685,7 +685,7 @@ check("浏览始终只轮转 A/B，C/D 不参与", srcOf("c") === "" && srcOf("d
 await setLayoutViaSettings("4");
 check("切到四图后已有图都还在（布局切换不清图）", srcOf("a") !== "" && srcOf("b") !== "");
 
-/* ===================== 8) 分隔条只在两图布局能拖 ===================== */
+/* ===================== 8) 分隔条已停用：两图跟四图一样等分 ===================== */
 click(byId("btn-layout-1"));
 await settle(2);
 check("单图下拖分隔条不产生 inline flex", (await dragSplitter()) === "", byId("pane-a").style.flex);
@@ -693,10 +693,10 @@ await setLayoutViaSettings("4");
 check("四图下拖分隔条不产生 inline flex", (await dragSplitter()) === "");
 click(byId("btn-layout-2"));
 await settle(2);
-check("两图下拖分隔条能改两窗比例", (await dragSplitter()).startsWith("0 0 "), byId("pane-a").style.flex);
+check("两图下拖分隔条也不产生 inline flex（等分网格，拖动逻辑已移除）", (await dragSplitter()) === "", byId("pane-a").style.flex);
 click(byId("btn-layout-1"));
 await settle(2);
-check("切布局时抹掉分隔条留下的 inline flex", byId("pane-a").style.flex === "", byId("pane-a").style.flex);
+check("切布局时抹掉历史残留的 inline flex", byId("pane-a").style.flex === "", byId("pane-a").style.flex);
 
 /* ===================== 8.5) 设置抽屉的开合：入口高亮必须跟着抽屉 ===================== */
 const isOpen = () => byId("cmp-settings").classSet.has("is-open");
@@ -823,8 +823,16 @@ check("状态栏里不再放任何一个窗的文件信息（准入类只剩窗�
 check("工具栏已经不再放分窗入口，也不放 4 图按钮（只从设置里选）", ["a", "b", "c", "d"].every((k) => !html.includes(`id="btn-open-${k}"`)) && !html.includes('id="btn-layout-4"'));
 check("工具栏上也没有滚轮下拉了（只剩抽屉那一个入口）", !html.includes('id="sel-wheel"') && html.includes('id="sel-set-wheel"'));
 check("但「打开对比」（⌘O）与浏览列表还在", html.includes('id="btn-open-pair"') && html.includes('id="btn-strip"'));
-check("只有四图用网格，单图与两图都是横向 flex", css.includes("body.layout-4 .stage {") && !css.includes("body.layout-1 .stage {") && !css.includes("body.layout-2 .stage {"));
-check("非两图布局收起分隔条", /body:not\(\.layout-2\) \.splitter \{\s*display: none;/.test(css));
+check(
+  "两图照四图同一套等分网格（1fr 1fr），单图仍是 A 独占的横向 flex",
+  /body\.layout-4 \.stage \{[^}]*display: grid;[^}]*grid-template-columns: 1fr 1fr;/s.test(css) &&
+    /body\.layout-2 \.stage \{[^}]*display: grid;[^}]*grid-template-columns: 1fr 1fr;/s.test(css) &&
+    !css.includes("body.layout-1 .stage {")
+);
+check(
+  "两图不再用可拖分隔条（它是 stage 直接子项，藏起来才不占网格一格）",
+  /body\.layout-2 \.splitter,\s*body:not\(\.layout-2\) \.splitter \{\s*display: none;/.test(css)
+);
 check("单图下禁用同步开关有可见样式", /\.switch\.is-disabled \{[^}]*pointer-events: none;/.test(css));
 check("选中的窗格不再描那一圈蓝框（.is-picked 只当 DOM 标记，不给样式）", !/\.viewport\.is-picked\s*\{/.test(css));
 check("列表里的键盘选中行也不再描框（is-sel 同上，只挂类）", !/\.fs-row\.is-sel\s*\{/.test(css));
@@ -2277,7 +2285,9 @@ check(
   /if \(fromOutside\) lbKeepLayerOnce = true;/.test(xferJs) &&
     /if \(lbKeepLayerOnce\) \{\s*lbKeepLayerOnce = false;\s*return;\s*\}/.test(xferJs) &&
     /closeLbMenu\(true\)/.test(xferJs) &&
-    /lightboxPath = null;\s*\/\/[^\n]+\n\s*closeLbMenu\(\);/.test(xferJs)
+    // 关层现在还会清翻图候选 + lbSyncNav() 把计数/按钮归位，旧的「紧跟 closeLbMenu」断言过期
+    /lightboxPath = null;[\s\S]{0,220}?closeLbMenu\(\);/.test(xferJs) &&
+    /lbSyncNav\(\); \/\/ 关层也把计数清掉/.test(xferJs)
 );
 check(
   "滚轮/改窗口大小/失焦/Esc 一次收齐菜单与浮层（closeAllMenus 管 chat+msg+lb+fwd+find 五家，不能搬走一项就漏了哪份）",
@@ -2668,6 +2678,178 @@ check(
     // 把 ::after 本身删干净也照样绿（M11 踩过）
     /\.viewport\.is-pinned::after\s*\{[^}]*content: "固定"[^}]*pointer-events: none;[^}]*\}/.test(css)
 );
+
+check(
+  "同步只在像素尺寸相同时照搬 x/y；尺寸不同就只沿倍率、各自居中（否则会顶偏成「有的图偏右」）",
+  /adoptView\(ref\) \{/.test(cmpJs) &&
+    /const sameSize =\s*this\.natural\.w === ref\.natural\.w && this\.natural\.h === ref\.natural\.h;/.test(cmpJs) &&
+    /if \(sameSize \|\| !vw \|\| !vh\) \{\s*this\.st = \{ \.\.\.ref\.st \};/.test(cmpJs) &&
+    /x: Math\.round\(\(vw - this\.natural\.w \* scale\) \/ 2\)/.test(cmpJs) &&
+    // syncFrom 与 setImage 都走 adoptView，不再各写一份
+    /dst\.adoptView\(src\);/.test(cmpJs) &&
+    /this\.adoptView\(ref\);/.test(cmpJs) &&
+    !/dst\.st = \{ \.\.\.src\.st \};/.test(cmpJs)
+);
+check(
+  "适应窗口共用倍率后各窗仍居中：以视口中心为锚缩放，不把图推到边上",
+  /p\.st\.x = \(p\.st\.x - vw \/ 2\) \* k \+ vw \/ 2/.test(cmpJs) &&
+    /p\.st\.y = \(p\.st\.y - vh \/ 2\) \* k \+ vh \/ 2/.test(cmpJs) &&
+    /Math\.min\(\.\.\.loaded\.map\(\(p\) => p\.st\.scale\)\)/.test(cmpJs)
+);
+
+check(
+  "适应窗口统一走 refitVisible（各窗居中 + 同步时统一倍率），分隔条拖动逻辑已移除",
+  /function refitVisible\(\)/.test(cmpJs) &&
+    /el\("btn-fit"\)\.addEventListener\("click", refitVisible\)/.test(cmpJs) &&
+    !/pointermove[\s\S]{0,200}?panes\.a\.root\.style\.flex/.test(cmpJs)
+);
+
+check(
+  "适应窗口留一圈空白：fit 倍率乘 FIT_MARGIN（不撑满窗格），田字平铺不套这个系数",
+  /const FIT_MARGIN = 0\.9/.test(cmpJs) &&
+    /const fit = Math\.min\(vw \/ this\.natural\.w, vh \/ this\.natural\.h\) \* FIT_MARGIN/.test(cmpJs) &&
+    // tvFit 是「看接缝」用的，必须铺满，不能乘留白
+    !/function tvFit\(\)[\s\S]{0,240}?FIT_MARGIN/.test(cmpJs)
+);
+
+check(
+  "同步照搬 x/y 后兜底：窄窗里图被整个推出视野时退回本窗居中（只救「完全看不见」，倍率不动）",
+  /keepImageVisible\(\) \{/.test(cmpJs) &&
+    /const seen = this\.st\.x < vw && this\.st\.x \+ w > 0 && this\.st\.y < vh && this\.st\.y \+ h > 0/.test(cmpJs) &&
+    /if \(seen\) return;/.test(cmpJs) &&
+    /this\.st\.x = Math\.round\(\(vw - w\) \/ 2\)/.test(cmpJs) &&
+    // syncFrom 与 setImage 两处都得调
+    (cmpJs.match(/keepImageVisible\(\);/g) || []).length >= 2
+);
+
+check(
+  "两图等分网格：pane 的 inline flex 被忽略（拖偏的旧值不会再让一边倒）",
+  /body\.layout-2 \.pane,[\s\S]{0,60}?flex: none;/.test(css) &&
+    /body\.layout-2 \.stage \{[^}]*grid-template-columns: 1fr 1fr;/s.test(css)
+);
+
+/* 行为：B 窗被拖窄后，同步照搬 A 的位置不能把 B 的图整个推出窗外 */
+{
+  click(byId("btn-layout-2"));
+  await settle(2);
+  // 同步开关绑的是 change（不是 click），桩里必须按真事件走
+  byId("chk-sync").checked = true;
+  change(byId("chk-sync"));
+  await settle(2);
+  click(byId("btn-clear"));
+  await settle(2);
+  await openTo("a", A0);
+  await openTo("b", A1);
+  const vpB = byId("pane-b").querySelector(".viewport");
+  const vpA = byId("pane-a").querySelector(".viewport");
+  // 滚轮切到平移模式：wheel 会走 panBy + syncFrom，不用依赖 pointer capture
+  byId("sel-set-wheel").value = "pan";
+  change(byId("sel-set-wheel"));
+  await settle(2);
+  // 模拟分隔条把 B 拖到只剩 140px
+  vpB.clientWidth = 140;
+  // A 往右平移 300px：位移变成 40+300=340，图宽 720 —— 照搬给 140 宽的 B 就整张在窗外
+  vpA.dispatchEvent({ type: "wheel", deltaX: -300, deltaY: 0, clientX: 200, clientY: 150, preventDefault() {} });
+  await settle(2);
+  const tf = byId("pane-b").querySelector(".layer").style.transform || "";
+  const mT = /translate\(([-\d.e+]+)px, ([-\d.e+]+)px\)/.exec(tf);
+  const mS = /scale\(([-\d.e+]+)\)/.exec(tf);
+  const bx = mT ? Number(mT[1]) : 0;
+  const bs = mS ? Number(mS[1]) : 1;
+  const bw = 600 * bs;
+  check(
+    "窄 B 窗同步后图仍在窗内（不会被参照窗的位移整个推出视野）",
+    bx < 140 && bx + bw > 0,
+    `x=${bx} w=${bw} tf=${tf}`
+  );
+  // 还原，别影响后续可能的用例
+  vpB.clientWidth = 800;
+}
+
+/* 单图档：载入那一刻窗格还没量到宽度（0），宽度回来之后要自己补一次适应，
+   否则图会停在初始 scale=1 / x=0（左上角、原始像素），看着就是「一张图没居中」 */
+{
+  click(byId("btn-layout-1"));
+  await settle(2);
+  click(byId("btn-clear"));
+  await settle(2);
+  const vpA1 = byId("pane-a").querySelector(".viewport");
+  vpA1.clientWidth = 0;
+  await openTo("a", A0);
+  vpA1.clientWidth = 800;
+  // fit 的补算走 setTimeout(16)，settle 的 0ms 循环等不到，这里实等一小会儿
+  await new Promise((r) => setTimeout(r, 90));
+  const tf1 = byId("pane-a").querySelector(".layer").style.transform || "";
+  const m1 = /translate\(([-\d.e+]+)px, ([-\d.e+]+)px\) scale\(([-\d.e+]+)\)/.exec(tf1);
+  const sx = m1 ? Number(m1[1]) : 0;
+  const sy = m1 ? Number(m1[2]) : 0;
+  const ss = m1 ? Number(m1[3]) : 1;
+  // 600×400 的图放进 800×600：fit=1.2，居中 = ((800-720)/2, (600-480)/2) = (40, 60)
+  check(
+    "单图档：窗格尺寸晚到时自动补一次适应，图居中而不是停在左上角",
+    Math.abs(sx - 40) <= 1 && Math.abs(sy - 60) <= 1 && Math.abs(ss - 1.2) < 0.01,
+    `x=${sx} y=${sy} s=${ss} tf=${tf1}`
+  );
+  vpA1.clientWidth = 800;
+}
+
+check(
+  "窗口 resize 会重新适应，且停手后再补一次（布局定稿前读到的是中间宽度）",
+  /window\.addEventListener\("resize", \(\) => \{\s*if \(currentView\(\) !== "compare"\)/s.test(cmpJs) &&
+    /resizeTimer = setTimeout\(run, 150\)/.test(cmpJs) &&
+    /const run = \(\) => \{\s*resizeRaf = 0;\s*refitVisible\(\);/.test(cmpJs)
+);
+check(
+  "fit 用真实渲染宽高（getBoundingClientRect）而不是滞后的 clientWidth",
+  (() => {
+    const at = cmpJs.indexOf("  fit(broadcast = true) {");
+    const body = at < 0 ? "" : cmpJs.slice(at, cmpJs.indexOf("\n  }", at));
+    return /getBoundingClientRect\(\)/.test(body) && /box\.width \|\| cw/.test(body);
+  })()
+);
+check(
+  "探针宽高与真实渲染不一致时（EXIF/SVG）用 img 自身尺寸重算居中，不照旧值算偏",
+  /calibrateNatural\(fallback\) \{/.test(cmpJs) &&
+    /const w = this\.img\.naturalWidth \|\| 0;/.test(cmpJs) &&
+    /if \(w === this\.natural\.w && h === this\.natural\.h\) return;/.test(cmpJs) &&
+    /this\.img\.style\.width = w \+ "px";/.test(cmpJs) &&
+    /this\.fit\(false\);/.test(cmpJs) &&
+    /this\.calibrateNatural\(true\);/.test(cmpJs)
+);
+
+/* 行为：图片实际渲染偏右时，点「适应窗口」要按真实盒子把它拉回对称 */
+{
+  click(byId("btn-layout-1"));
+  await settle(2);
+  click(byId("btn-clear"));
+  await settle(2);
+  await openTo("a", A0);
+  const canvas = byId("pane-a").querySelector(".canvas");
+  const vpA2 = byId("pane-a").querySelector(".viewport");
+  const realRect = canvas.getBoundingClientRect;
+  // 假装图片渲染时整体右偏 20px（左留白 70、右留白 30，窗宽 800、图宽 700）
+  canvas.getBoundingClientRect = () => ({
+    left: vpA2.getBoundingClientRect().left + 70,
+    right: vpA2.getBoundingClientRect().right - 30,
+    top: vpA2.getBoundingClientRect().top,
+    bottom: vpA2.getBoundingClientRect().bottom,
+    width: 700,
+    height: 600,
+  });
+  click(byId("btn-fit"));
+  // 校正在下一帧（rAF/setTimeout 16ms）才跑，settle 的 0ms 循环等不到
+  await new Promise((r) => setTimeout(r, 60));
+  const tf2 = byId("pane-a").querySelector(".layer").style.transform || "";
+  const m2 = /translate\(([-\d.e+]+)px, ([-\d.e+]+)px\) scale\(([-\d.e+]+)\)/.exec(tf2);
+  const x2 = m2 ? Number(m2[1]) : 0;
+  // 覆写的渲染盒宽 700、窗 800 → 按实际盒居中应是 (800-700)/2 = 50
+  check(
+    "渲染盒与计算值不符时，适应窗口按实际盒重算位置（x 从 40 修到 50）",
+    Math.abs(x2 - 50) <= 1,
+    `x=${x2} tf=${tf2}`
+  );
+  canvas.getBoundingClientRect = realRect;
+}
 
 console.log(`\n合计 PASS=${passed} FAIL=${failed}`);
 process.exit(failed ? 1 : 0);

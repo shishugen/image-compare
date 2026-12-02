@@ -1756,6 +1756,44 @@ pub fn reveal_in_folder(path: String) -> Result<(), String> {
     Ok(())
 }
 
+/// 打开聊天消息里的网址（系统默认浏览器）。
+///
+/// 消息内容来自对端，不能什么 scheme 都交给系统：只放行 http/https，
+/// `file://` / `javascript:` / `data:` 一律拒绝，免得一条消息就能让本机
+/// 去碰本地文件或执行别的动作。直接给系统命令传参数、不经过 shell，
+/// 所以网址里的 `&`、`;` 不会被当成命令分隔符。
+#[tauri::command]
+pub fn open_url(url: String) -> Result<(), String> {
+    let u = url.trim();
+    let lower = u.to_ascii_lowercase();
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return Err(format!("只支持 http/https 链接: {u}"));
+    }
+
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.arg(u);
+        c
+    };
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("explorer");
+        c.arg(u);
+        c
+    };
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(u);
+        c
+    };
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("调用系统浏览器失败: {e}"))
+}
+
 /// 「下载 / 另存为」：收到的东西本来就落在本机收件箱，这里只是把它复制到用户选的位置。
 /// 单文件走保存对话框，目录走选目录 + 递归复制（跟微信的「另存为…」一致）。
 /// 返回 None 表示用户取消了，不当作错误。

@@ -13,6 +13,7 @@ mod lib_cmds;
 mod net;
 mod pair;
 mod prefs;
+mod shot;
 mod sort;
 mod store;
 
@@ -63,6 +64,20 @@ fn set_always_on_top(app: tauri::AppHandle, on: bool) -> Result<bool, String> {
         .ok_or_else(|| "主窗口已经不在了".to_string())?;
     w.set_always_on_top(on).map_err(|e| e.to_string())?;
     Ok(on)
+}
+
+/// 临时诊断：把前端算出来的几何写进 /tmp，排查「图不居中」用。
+/// 只追加、不报错（写失败就当没这回事），不影响任何功能。
+#[tauri::command]
+fn debug_log(msg: String) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/tmp/image-compare-debug.log")
+    {
+        let _ = writeln!(f, "{}", msg);
+    }
 }
 
 /// 读图片字节（拖拽进窗口的原生路径与对话框选中的路径都走这里），返回 base64 data URL + 元信息
@@ -275,7 +290,11 @@ pub fn run() {
             on_second_instance(app, argv);
         }))
         .plugin(tauri_plugin_dialog::init())
+        // 截图快捷键：必须在 setup 之前接上，setup 里才注册得了具体的键
+        .plugin(shot::plugin())
         .manage(PendingOpens::default())
+        .manage(shot::ShotBuffer::default())
+        .manage(shot::PinPaths::default())
         .setup(|app| {
             // 调试构建自动打开 DevTools，便于看前端 console
             #[cfg(debug_assertions)]
@@ -302,10 +321,14 @@ pub fn run() {
             // 冷启动先设一次角标：历史里本来就有未读的话，不该等到下一条新消息才亮
             hub.emit_sessions();
             app.manage(hub);
+            // 截图快捷键要在 store 进 state 之后注册：init 会读 prefs 里存的那个组合键。
+            // 注册失败只打日志，不 return Err —— 截图用不了不该让整个应用起不来
+            shot::init(&app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             pick_images,
+            debug_log,
             read_image,
             list_folder_images,
             take_pending_paths,
@@ -329,6 +352,7 @@ pub fn run() {
             net::session_pin,
             net::session_clear,
             net::reveal_in_folder,
+            net::open_url,
             net::inbox_dir,
             net::storage_stats,
             net::inbox_cleanup,
@@ -356,7 +380,17 @@ pub fn run() {
             sort::apply_sort,
             sort::undo_sort,
             prefs::get_prefs,
-            prefs::set_prefs
+            prefs::set_prefs,
+            shot::shot_take,
+            shot::shot_begin,
+            shot::shot_close,
+            shot::shot_store,
+            shot::shot_pin,
+            shot::pin_src,
+            shot::pin_close,
+            shot::pin_resize,
+            shot::shot_to_chat,
+            shot::set_shot_hotkey
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

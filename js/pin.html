@@ -1,0 +1,97 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>钉图</title>
+<style>
+  /* 钉图窗：无边框、始终置顶、透明底。整窗就是一张图，
+     可拖、可缩放、右键/双击/× 关掉 */
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+    user-select: none;
+    font: 12px/1.4 -apple-system, "PingFang SC", sans-serif;
+  }
+  #wrap {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    border-radius: 4px;
+    overflow: hidden;
+    /* 一道很淡的白边 + 阴影：截图本身常常是浅色，落在白背景上会糊成一片 */
+    box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.35), 0 10px 30px rgba(0, 0, 0, 0.45);
+    cursor: grab;
+  }
+  #wrap:active { cursor: grabbing; }
+  #pic {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain; /* 缩放窗口时不拉变形，多出来的地方透明 */
+    -webkit-user-drag: none;
+    pointer-events: none;
+  }
+
+  /* 右上角关闭：平时半透明，鼠标进来才亮，不抢图的注意力 */
+  #close {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: rgba(20, 22, 28, 0.62);
+    color: #fff;
+    font: 13px/20px -apple-system, sans-serif;
+    text-align: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.15s;
+  }
+  #wrap:hover #close { opacity: 1; }
+  #close:hover { background: #d9534f; }
+
+  /* 右下角缩放把手：只占 14px，避开图片主体 */
+  #grip {
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 14px;
+    height: 14px;
+    cursor: nwse-resize;
+    background: linear-gradient(135deg, transparent 0 50%, rgba(255, 255, 255, 0.55) 50% 62%, transparent 62% 74%, rgba(255, 255, 255, 0.55) 74% 86%, transparent 86%);
+    opacity: 0.8;
+  }
+
+  #err {
+    position: absolute;
+    inset: 0;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    background: rgba(40, 22, 24, 0.94);
+    color: #ffd9dc;
+    font-size: 12px;
+    line-height: 1.6;
+    text-align: center;
+  }
+</style>
+</head>
+<body>
+  <div id="wrap" data-tauri-drag-region>
+    <img id="pic" alt="" data-tauri-drag-region />
+    <div id="err"></div>
+    <button id="close" title="关掉这张钉图">×</button>
+    <div id="grip" title="拖动改变大小"></div>
+  </div>
+
+<script src="pin.js"></script>
+</body>
+</html>

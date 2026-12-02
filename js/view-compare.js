@@ -38,6 +38,8 @@ import { tilePlacements } from "./tile.js";
 const MIN_SCALE = 0.25;
 const MAX_SCALE = 8;
 const PAN_STEP = 40;
+/** 适应窗口留一圈空白：倍率按窗格算出来后再乘这个数，图不撑满、四周各留 (1-FIT_MARGIN)/2 */
+const FIT_MARGIN = 0.9;
 
 const ui = {
   stage: el("stage"),
@@ -238,6 +240,141 @@ class Pane {
     this.img.style.imageRendering = scale >= 2 ? "pixelated" : "auto";
   }
 
+  /**
+   * 同步借用参照窗的视图：
+   * - 两张图**像素尺寸相同**时才连 x/y 一起照搬，翻页时确实停在同一块区域；
+   * - 尺寸不同（竖图配宽图）时绝对 x/y 对不上号，照搬只会把图顶偏（「有的图片偏右」就是这么来的），
+   *   所以只沿用倍率，位置按自己这张图居中；
+   * - 本窗尺寸还没量出来（vw=0）时先照搬，等 refitVisible 再纠正。
+   */
+  adoptView(ref) {
+    const { w: vw, h: vh } = this.size;
+    const sameSize =
+      this.natural.w === ref.natural.w && this.natural.h === ref.natural.h;
+    if (sameSize || !vw || !vh) {
+      this.st = { ...ref.st };
+    } else {
+      const scale = Math.min(ref.st.scale, MAX_SCALE);
+      this.st = {
+        scale,
+        x: Math.round((vw - this.natural.w * scale) / 2),
+        y: Math.round((vh - this.natural.h * scale) / 2),
+        floor: Math.min(MIN_SCALE, scale),
+      };
+    }
+    this.apply();
+  }
+
+  /**
+   * 同步沿用的是参照窗按它自己宽度算出的 x/y；本窗被分隔条拖得很窄时，
+   * 那组位移可能把整张图推到窗外，看着就是「这个窗没有图」。
+   * 只纠正「完全看不见」这一种：图有一角还在窗里就尊重用户当前平移，
+   * 倍率不动（同步的语义还在），只把位置退回本窗居中。
+   */
+  keepImageVisible() {
+    if (!this.loaded) return;
+    const { w: vw, h: vh } = this.size;
+    if (!vw || !vh) return;
+    const w = this.natural.w * this.st.scale;
+    const h = this.natural.h * this.st.scale;
+    const seen = this.st.x < vw && this.st.x + w > 0 && this.st.y < vh && this.st.y + h > 0;
+    if (seen) return;
+    this.st.x = Math.round((vw - w) / 2);
+    this.st.y = Math.round((vh - h) / 2);
+    this.apply();
+  }
+
+  /**
+   * 用这个 img 自己的固有尺寸再校准一次。measureNatural 用的是一枚临时探针，
+   * 遇到 EXIF 旋转（手机直出照片）或 SVG 的 viewBox 缩放时，探针报的宽高
+   * 可能和真正渲染出来的不一致；照旧值居中就会把图算偏（典型症状：有的图偏右）。
+   * 只在不一致时动，正常图片一次都不会触发。
+   */
+  calibrateNatural(fallback) {
+    const apply = () => {
+      const w = this.img.naturalWidth || 0;
+      const h = this.img.naturalHeight || 0;
+      if (!w || !h) return;
+      if (w === this.natural.w && h === this.natural.h) return;
+      this.natural = { w, h };
+      this.img.style.width = w + "px";
+      this.img.style.height = h + "px";
+      this.fit(false);
+    };
+    if (this.img.complete && this.img.naturalWidth) {
+      apply();
+      return;
+    }
+    if (typeof this.img.addEventListener === "function") {
+      this.img.addEventListener("load", apply, { once: true });
+      return;
+    }
+    // 老 WebView / 测试桩没有 addEventListener：包一层 onload，别把原来的顶掉
+    const prev = this.img.onload;
+    this.img.onload = (ev) => {
+      if (prev) prev.call(this.img, ev);
+      apply();
+    };
+    // 已经解码完但 complete 没报出来（某些格式）：下一轮再看一眼
+    if (fallback) setTimeout(apply, 0);
+  }
+
+  /**
+   * 按**渲染后的实际盒子**做一次对称校正。前面所有居中都是「算」出来的，
+   * 真机上仍可能因为 EXIF、CSS、未知布局让图偏到一边（用户反馈「有的图片偏右」）。
+   * 这里直接量视口与图片的实际左右/上下留白，差超过 2px 就按差值挪回正中。
+   * 只在自己 fit 之后调用，不干扰用户的缩放/平移。
+   */
+  centerByRects() {
+    const vp = this.viewport;
+    if (!vp || typeof this.img.getBoundingClientRect !== "function") return;
+    const vr = vp.getBoundingClientRect();
+    const ir = this.img.getBoundingClientRect();
+    if (!vr.width || !vr.height || !ir.width || !ir.height) return;
+    // 窗格尺寸和 fit 时记下的不一样（布局在 fit 之后才定稿）→ 倍率都得重算，不能只挪位置
+    if (
+      this.fitVp &&
+      (Math.abs(this.fitVp.w - vr.width) > 2 || Math.abs(this.fitVp.h - vr.height) > 2)
+    ) {
+      this.fit(false);
+      return;
+    }
+    const leftGap = ir.left - vr.left;
+    const rightGap = vr.right - ir.right;
+    const topGap = ir.top - vr.top;
+    const bottomGap = vr.bottom - ir.bottom;
+    // 直接按实际盒重算目标位置（不累加差值，避免多帧累计漂移）。
+    // translate 是相对视口左上角的屏幕像素，缩放后的宽度就是 ir.width。
+    const targetX = Math.round((vr.width - ir.width) / 2);
+    const targetY = Math.round((vr.height - ir.height) / 2);
+    const dx = Math.abs(targetX - this.st.x);
+    const dy = Math.abs(targetY - this.st.y);
+    // 临时诊断（排查居中问题用）：每次适应都记一行，确认这条路径到底跑没跑
+    invoke("debug_log", {
+      msg: `pane=${this.key} vp=${vr.width.toFixed(1)}x${vr.height.toFixed(1)} vpLeft=${vr.left.toFixed(1)} win=${window.innerWidth} imgCenterX=${(ir.left + ir.width / 2).toFixed(1)} winCenterX=${(window.innerWidth / 2).toFixed(1)} img=${ir.width.toFixed(1)} gaps L=${leftGap.toFixed(1)} R=${rightGap.toFixed(1)} st=${JSON.stringify(this.st)} target=${targetX},${targetY}`,
+    }).catch(() => {});
+    if (dx <= 2 && dy <= 2) return;
+    this.st.x = targetX;
+    this.st.y = targetY;
+    this.apply();
+  }
+
+  /**
+   * 下一帧再量。刚设完 transform 就在同一任务里读 rect，拿到的可能还是上一帧的
+   * 布局盒（合成层 / will-change 下尤其如此），校正就会算成 0 或算到反方向。
+   * 用 rAF 等一帧，失败再退回 setTimeout；多次 fit 只排一次。
+   */
+  scheduleCenter() {
+    if (this.centerPending) return;
+    this.centerPending = true;
+    const run = () => {
+      this.centerPending = false;
+      if (this.loaded) this.centerByRects();
+    };
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+    else setTimeout(run, 16);
+  }
+
   /** 载入图片并适应窗口；path 是本机原路径，没有它就不能「作为文件复制」 */
   async setImage({ dataUrl, name, size, natural, path }) {
     this.img.src = dataUrl;
@@ -249,15 +386,18 @@ class Pane {
     this.root.classList.add("has-image");
     this.tagName.textContent = shortTagName(name) || this.key.toUpperCase();
     this.tagName.title = name || "";
-    // 同步模式下已有其它图载入：直接沿用它的视图，各窗立刻看到同一区域
+    // 同步模式下已有其它图载入：同尺寸沿用它的视图（停在同一块区域），
+    // 尺寸不同则只沿用倍率、位置按自己居中——照搬绝对位移会把新图顶偏
     const ref = referencePane(this);
     if (isSync() && ref) {
-      this.st = { ...ref.st };
-      this.apply();
+      this.adoptView(ref);
+      this.keepImageVisible();
       refreshZoom();
     } else {
       this.fit(false);
     }
+    // 探针量的宽高与真实渲染不一致时（EXIF/SVG），解码后按 img 自己的尺寸重算居中
+    this.calibrateNatural(true);
     refreshStatus();
     tvRefreshBtn();
   }
@@ -277,9 +417,30 @@ class Pane {
   /** 适应本窗（broadcast=false 时不通知另一个窗） */
   fit(broadcast = true) {
     if (!this.loaded) return;
-    const { w: vw, h: vh } = this.size;
-    if (!vw || !vh) return; // 视图被隐藏时尺寸为 0，此时不能重算，否则图会缩成 0
-    const fit = Math.min(vw / this.natural.w, vh / this.natural.h);
+    // 用真实渲染宽高，而不是 clientWidth：窗口/侧栏刚变过时 clientWidth 会滞后一帧，
+    // 按它算居中就会「图偏左、右边大片空白」（实测 vp=1464 时 clientWidth 还报 1053）。
+    const box = this.viewport.getBoundingClientRect();
+    const { w: cw, h: ch } = this.size;
+    const vw = box.width || cw;
+    const vh = box.height || ch;
+    if (!vw || !vh) {
+      // 视图刚切过来、布局还没落到尺寸上（clientWidth=0）时不能按 0 算，
+      // 但也不能就这么丢掉——丢掉的话图停在初始 scale=1/x=0（左上角、原始像素），
+      // 看着就是「一张图没居中」。下一帧再量一次，最多重试 3 次防死循环。
+      const n = (this.fitRetries || 0) + 1;
+      this.fitRetries = n;
+      if (n <= 3) {
+        const again = () => {
+          if (this.loaded) this.fit(broadcast);
+        };
+        if (typeof requestAnimationFrame === "function") requestAnimationFrame(again);
+        else setTimeout(again, 16);
+      }
+      return;
+    }
+    this.fitRetries = 0;
+    // 留一圈空白：不按原图比例撑满窗格，乘 FIT_MARGIN 缩一档
+    const fit = Math.min(vw / this.natural.w, vh / this.natural.h) * FIT_MARGIN;
     // 适应窗口不能被 MIN_SCALE 卡住下限：高分辨率图要 fit 到 0.1 甚至更小才塞得进窗，
     // 强收进 0.25 就会比窗还大、看着像没自适应（只留 MAX_SCALE 上限，小图不无限放大）。
     // floor 记下这个 fit 倍率，后续手动缩放以它为下限，不会一下子跳回 0.25
@@ -290,7 +451,11 @@ class Pane {
       y: Math.round((vh - this.natural.h * scale) / 2),
       floor: Math.min(MIN_SCALE, scale),
     };
+    // 记下这次 fit 用的窗格尺寸：下一帧校正时若尺寸又变了，就知道要整份重算
+    this.fitVp = { w: vw, h: vh };
     this.apply();
+    // 下一帧按真实渲染盒校一次，兜住测量/布局带来的偏差（同步读 rect 会拿到旧值）
+    this.scheduleCenter();
     if (broadcast && isSync()) syncFrom(this);
     refreshZoom();
   }
@@ -546,8 +711,9 @@ function syncFrom(src) {
   if (!isSync()) return;
   for (const dst of peersOf(src)) {
     if (!dst.loaded) continue;
-    dst.st = { ...src.st };
-    dst.apply();
+    dst.adoptView(src);
+    // 极端情况下（窗被压得很窄）照搬仍可能出界，兜一层
+    dst.keepImageVisible();
   }
   refreshZoom();
 }
@@ -1942,7 +2108,8 @@ for (const k of LAYOUTS) {
   });
 }
 
-el("btn-fit").addEventListener("click", () => {
+/** 所有可见窗重新适应（= 点「适应窗口」那套逻辑）。分隔条拖完也走它：窗宽变了要重居中 */
+function refitVisible() {
   const visible = visiblePanes();
   for (const p of visible) p.fit(false);
   // 多窗都载入且开启同步时共用一个倍率（取最小者），保证每张图都完整可见
@@ -1959,7 +2126,9 @@ el("btn-fit").addEventListener("click", () => {
     }
   }
   refreshZoom();
-});
+}
+
+el("btn-fit").addEventListener("click", refitVisible);
 
 el("btn-actual").addEventListener("click", () => {
   const targets = isSync() ? visiblePanes() : [activePane];
@@ -2123,32 +2292,10 @@ if (ui.btnPinPane) {
   });
 }
 
-/* ------------------------------- 分隔条拖动 ------------------------------- */
-(() => {
-  let dragging = false;
-  ui.splitter.addEventListener("pointerdown", (ev) => {
-    if (layout !== "2") return; // 四图网格下等分两列、单图下只剩一个窗，都不允许拖
-    dragging = true;
-    ui.splitter.setPointerCapture(ev.pointerId);
-    ui.splitter.classList.add("active");
-  });
-  ui.splitter.addEventListener("pointermove", (ev) => {
-    if (!dragging || layout !== "2") return;
-    const rect = ui.stage.getBoundingClientRect();
-    if (!rect.width) return;
-    const ratio = clamp((ev.clientX - rect.left) / rect.width, 0.15, 0.85);
-    panes.a.root.style.flex = `0 0 ${ratio * 100}%`;
-    panes.b.root.style.flex = `0 0 ${(1 - ratio) * 100 - 0.6}%`;
-  });
-  const stop = (ev) => {
-    if (!dragging) return;
-    dragging = false;
-    ui.splitter.classList.remove("active");
-    if (ev && ev.pointerId !== undefined) ui.splitter.releasePointerCapture(ev.pointerId);
-  };
-  ui.splitter.addEventListener("pointerup", stop);
-  ui.splitter.addEventListener("pointercancel", stop);
-})();
+/* ------------------------------- 分隔条 -------------------------------
+   两图档已改成与四图同一套等分网格（1fr 1fr），分隔条不再参与布局、也不可拖：
+   以前拖偏会让一边倒，配合同步还会把另一窗的图推出视野，看着像「只剩一张」。
+   HTML 里那枚 #splitter 留在原地（CSS 隐藏），保留它只为了布局结构不缺口。 */
 
 /* --------------------------------------------------------------------------
  * 快捷键：只在对比视图生效，且焦点在输入框（含收藏/传输的文本域）时全部让行
@@ -2586,7 +2733,29 @@ window.addEventListener("keydown", (ev) => {
 });
 
 /* ------------------------------- 初始化 -------------------------------- */
-window.addEventListener("resize", () => refreshZoom());
+// 窗口大小变了必须重新适应：窗格宽度变了，图的居中位置也就变了。
+// 只刷新百分比的话，图会停在旧 x/y —— 实测拉大窗口后窗格从 1053 变成 1464，
+// 图还按 1053 居中，看着就是「偏左/偏右」。节流到每帧最多一次。
+let resizeRaf = 0;
+let resizeTimer = 0;
+window.addEventListener("resize", () => {
+  if (currentView() !== "compare") {
+    refreshZoom();
+    return;
+  }
+  const run = () => {
+    resizeRaf = 0;
+    refitVisible();
+  };
+  // 拖窗口时先跟一帧；停手 150ms 再补一次——布局定稿前的宽度是中间值，
+  // 只在中间值上 fit 会让图停偏（实测同一窗格先后读到 1053 / 1464）
+  if (!resizeRaf) {
+    if (typeof requestAnimationFrame === "function") resizeRaf = requestAnimationFrame(run);
+    else resizeRaf = setTimeout(run, 16);
+  }
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(run, 150);
+});
 // 窗口尺寸一变，fixed 菜单的量位贴在原处就不对了，直接收掉
 window.addEventListener("resize", closeImgMenu);
 for (const p of Object.values(panes)) p.apply();
