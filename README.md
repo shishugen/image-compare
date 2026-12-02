@@ -1693,6 +1693,26 @@ kill %1; rm -rf "$SB"
     发聊天 = `["shot_store","shot_to_chat"]`；0 个 JS 异常（顺带修掉自检 catch 里二次调 invoke 的未捕获错误）。
 
 
+66. **同步命令里建窗口：Windows 会死锁，按钮永远停在「截图中…」**（2026-12-02 用户实测）。
+    截图按钮走 `shot_begin` 命令，原来是 `pub fn`（同步）。**Windows 上同步命令本身就在主线程执行**，
+    命令里再 `WebviewWindowBuilder::build()` 要等主线程处理 WebView2 的消息 —— 主线程正被这条命令
+    占着，于是永远等下去；前端 `await invoke(...)` 也跟着不返回，`finally` 不跑，按钮就卡在「截图中…」。
+
+    同一个功能用快捷键却没问题，因为那条路径早就包了 `run_on_main_thread`。**这个不对称就是线索**。
+
+    定稿口径：**凡是创建 / 显示 / 隐藏窗口的命令，一律 `async` + 回主线程**。
+    加了一个 `on_main(app, f)` 小工具（`run_on_main_thread` + oneshot 回传，**10 秒超时**）：
+    主线程真卡住时宁可报错，也不能让按钮永远不回来。`shot_begin` / `shot_pin` 走它；
+    `shot_close` / `shot_hide` / `shot_show` / `pin_close` / `pin_resize` / `shot_to_chat`
+    是「投递不等结果」（`pin_resize` 拖动时每帧都调，等结果会顿）。
+
+    配套坑：`create_pin_window` 里传 `&AppHandle` 给 `WebviewWindowBuilder::new` 时，泛型会推成
+    `M = &AppHandle`，而 `&AppHandle` 不实现 `Manager` —— 要 `let handle = app.clone()` 后把
+    `&handle` 交给 `new`。
+
+    证据：mac / windows 双平台 `cargo check` 通过（Windows 用假 `llvm-rc` 绕过资源编译），
+    `cargo test` 126 绿，前端自检全过。
+
 ## 八、对比视图：浏览侧栏（两个源 + 前后两张同时在屏上）
 
 **列表有两个源可切，默认是「最近看过」。** 侧栏头部那两枚 tab（`#btn-src-history` / `#btn-src-dir`）就是源开关：

@@ -371,17 +371,44 @@ pub fn shot_take(buf: State<'_, ShotBuffer>) -> Result<ShotData, String> {
     })
 }
 
-/// 手动入口（设置页 / 工具栏那枚按钮）。和快捷键走同一条路
+/// 把「必须在 UI 主线程做的事」丢回主线程，并等它做完。
+///
+/// 为什么非要有这个：Windows 上同步命令本身就运行在主线程，如果在命令里直接
+/// `WebviewWindowBuilder::build()`，建窗要等主线程处理 WebView2 的消息 ——
+/// 而主线程正被这条命令占着，于是**永远等下去**（用户看到的就是按钮一直停在
+/// 「截图中…」）。macOS 上 Tao 允许直接建窗，所以这个坑只在 Windows 暴露。
+///
+/// 带超时：主线程真卡住时宁可报错，也不能让按钮永远不回来。
+fn on_main<T, F>(app: &tauri::AppHandle, f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    app.run_on_main_thread(move || {
+        let _ = tx.send(f());
+    })
+    .map_err(|e| format!("切到主线程失败: {e}"))?;
+    rx.recv_timeout(std::time::Duration::from_secs(10))
+        .map_err(|_| "主线程 10 秒没有响应，这次截图已中止".to_string())
+}
+
+/// 手动入口（设置页 / 工具栏那枚按钮）。和快捷键走同一条路，
+/// 但必须 async + 回主线程 —— 见 on_main 的说明
 #[tauri::command]
-pub fn shot_begin(app: tauri::AppHandle) -> Result<(), String> {
-    open_overlay(&app)
+pub async fn shot_begin(app: tauri::AppHandle) -> Result<(), String> {
+    let a = app.clone();
+    on_main(&app, move || open_overlay(&a))?
 }
 
 #[tauri::command]
 pub fn shot_close(app: tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
-        let _ = w.close();
-    }
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = a.get_webview_window(OVERLAY_LABEL) {
+            let _ = w.close();
+        }
+    });
 }
 
 /// 临时藏起覆盖窗，但不销毁 —— 给「另存为」对话框让路。
@@ -391,21 +418,27 @@ pub fn shot_close(app: tauri::AppHandle) {
 /// 是因为用户可能在对话框里点「取消」，那时还得把框选与标注原样还给他。
 #[tauri::command]
 pub fn shot_hide(app: tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
-        let _ = w.hide();
-    }
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = a.get_webview_window(OVERLAY_LABEL) {
+            let _ = w.hide();
+        }
+    });
 }
 
 #[tauri::command]
 pub fn shot_show(app: tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
-        let _ = w.show();
-        let _ = w.set_focus();
-        // 让 WebView 重新拿到键盘焦点，否则从原生对话框回来后 Esc / 快捷键可能失灵
-        let _ = w.eval(
-            "document.body.tabIndex = -1; document.body.focus && document.body.focus();",
-        );
-    }
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = a.get_webview_window(OVERLAY_LABEL) {
+            let _ = w.show();
+            let _ = w.set_focus();
+            // 让 WebView 重新拿到键盘焦点，否则从原生对话框回来后 Esc 可能失灵
+            let _ = w.eval(
+                "document.body.tabIndex = -1; document.body.focus && document.body.focus();",
+            );
+        }
+    });
 }
 
 /// data URL → 原始字节。只认 image/png：前端 canvas 固定导出 PNG，
@@ -453,7 +486,7 @@ pub async fn shot_store(
 /// `x/y/w/h` 都是**逻辑像素**（前端选区坐标本身就是 CSS 像素），
 /// 覆盖窗就铺在主屏原点，所以不用再加显示器偏移
 #[tauri::command]
-pub fn shot_pin(
+pub async fn shot_pin(
     app: tauri::AppHandle,
     path: String,
     x: f64,
@@ -464,6 +497,23 @@ pub fn shot_pin(
     if !PathBuf::from(&path).is_file() {
         return Err(format!("找不到要钉住的图片: {path}"));
     }
+    let a = app.clone();
+    on_main(&app, move || create_pin_window(&a, path, x, y, w, h))?
+}
+
+/// 真正建钉图窗的部分。单独拎出来是因为它必须整段跑在主线程上（见 on_main）
+fn create_pin_window(
+    app: &tauri::AppHandle,
+    path: String,
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+) -> Result<(), String> {
+    // 用 owned handle 交给 builder：传 &AppHandle 会把泛型推成 &AppHandle，
+    // 而 WebviewWindowBuilder::new 要求 M: Manager
+    let handle = app.clone();
+    let app = &handle;
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let n = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
     let label = format!("{PIN_PREFIX}{n}");
@@ -482,7 +532,7 @@ pub fn shot_pin(
             .expect("PinPaths 锁中毒")
             .insert(label.clone(), path.clone());
     }
-    let win = WebviewWindowBuilder::new(&app, &label, WebviewUrl::App("pin.html".into()))
+    let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App("pin.html".into()))
         .title("钉图")
         .decorations(false)
         .transparent(true)
@@ -505,20 +555,26 @@ pub fn shot_pin(
 /// 要额外给 capacity 里加 allow-close，一条命令就把事办了
 #[tauri::command]
 pub fn pin_close(app: tauri::AppHandle, label: String) {
-    if let Some(w) = app.get_webview_window(&label) {
-        let _ = w.close();
-    }
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(w) = a.get_webview_window(&label) {
+            let _ = w.close();
+        }
+    });
 }
 
 /// 右下角把手拖动时改窗口大小。尺寸用**逻辑像素**（前端 innerWidth 就是它），
 /// 这里再兜一次下限：太小了连关闭按钮都点不到
 #[tauri::command]
 pub fn pin_resize(app: tauri::AppHandle, label: String, w: f64, h: f64) -> Result<(), String> {
-    let win = app
-        .get_webview_window(&label)
-        .ok_or_else(|| format!("钉图窗口 {label} 已经不在了"))?;
-    win.set_size(tauri::LogicalSize::new(w.max(60.0), h.max(40.0)))
-        .map_err(|e| format!("调整钉图大小失败: {e}"))
+    // 拖动把手时每帧都会调一次，所以只投递不等结果；窗口没了就安静忽略
+    let a = app.clone();
+    app.run_on_main_thread(move || {
+        if let Some(win) = a.get_webview_window(&label) {
+            let _ = win.set_size(tauri::LogicalSize::new(w.max(60.0), h.max(40.0)));
+        }
+    })
+    .map_err(|e| format!("调整钉图大小失败: {e}"))
 }
 
 /// 钉图窗加载完来问自己该显示哪张图。命令式取而不是 URL 传参：
@@ -538,16 +594,20 @@ pub fn shot_to_chat(app: tauri::AppHandle, path: String) -> Result<(), String> {
     if !PathBuf::from(&path).is_file() {
         return Err(format!("找不到要发送的截图: {path}"));
     }
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.show();
-        let _ = w.unminimize();
-        let _ = w.set_focus();
-    }
-    app.emit("shot:to-chat", path).map_err(|e| format!("通知主窗口失败: {e}"))?;
-    if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
-        let _ = w.close();
-    }
-    Ok(())
+    // 显示主窗、发事件、关掉覆盖窗，三件事都要在主线程做
+    let a = app.clone();
+    app.run_on_main_thread(move || {
+        if let Some(w) = a.get_webview_window("main") {
+            let _ = w.show();
+            let _ = w.unminimize();
+            let _ = w.set_focus();
+        }
+        let _ = a.emit("shot:to-chat", path);
+        if let Some(w) = a.get_webview_window(OVERLAY_LABEL) {
+            let _ = w.close();
+        }
+    })
+    .map_err(|e| format!("切换窗口失败: {e}"))
 }
 
 /* --------------------------------------------------------------------------
