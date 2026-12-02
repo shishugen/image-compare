@@ -4,9 +4,9 @@
 //! （`js/shot.html`）。这样裁剪出来的像素只有前端那一份，不会出现「Rust 按物理
 //! 像素裁、前端按 CSS 像素框」两套坐标对不上、截出来偏一截的情况。
 //!
-//! 截图本身走系统 `screencapture` 子进程，不引 `image` / `xcap` 那套解码依赖：
-//! 这个项目只需要一张 PNG 和它的宽高，PNG 头里本来就有宽高（见 `png_size`）。
-//! 代价是**只支持 macOS**，Windows 上命令直接报一句人话，不静默失败。
+//! 拍屏走各平台系统自带能力（mac 的 `screencapture` / Windows 的 PowerShell +
+//! System.Drawing），不引 `image` / `xcap` 那套解码依赖：这个项目只需要一张 PNG
+//! 和它的宽高，PNG 头里本来就有宽高（见 `png_size`）。
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde::Serialize;
@@ -87,9 +87,15 @@ fn ensure_screen_permission() -> Result<(), String> {
     Err("还没有「屏幕录制」权限：打开 系统设置 → 隐私与安全性 → 屏幕录制，勾选「图片对比」，然后重启本应用再试。".into())
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows 没有屏幕录制的 TCC 机制，不需要事先申请权限
+#[cfg(target_os = "windows")]
 fn ensure_screen_permission() -> Result<(), String> {
-    Err("截图目前只支持 macOS".into())
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn ensure_screen_permission() -> Result<(), String> {
+    Err("截图目前只支持 macOS 和 Windows".into())
 }
 
 /// 只截主显示器。`-x` 不播快门声，`-m` 只拍主屏，`-t png` 明确格式。
@@ -115,17 +121,89 @@ fn capture_png() -> Result<Vec<u8>, String> {
         let _ = std::fs::remove_file(&path);
         return Err(if msg.is_empty() { "截图失败（screencapture 退出异常）".into() } else { msg });
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("读不到截图结果: {e}"))?;
-    let _ = std::fs::remove_file(&path);
+    read_capture(&path)
+}
+
+/// 两个平台都是「系统进程把 PNG 写到临时文件」，读文件、清临时文件、验 PNG 头
+/// 这一步完全共用，避免两边各写一份、改一处漏一处
+fn read_capture(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读不到截图结果: {e}"))?;
+    let _ = std::fs::remove_file(path);
     if bytes.len() < 24 || &bytes[1..4] != b"PNG" {
         return Err("截图没有生成有效的 PNG".into());
     }
     Ok(bytes)
 }
 
-#[cfg(not(target_os = "macos"))]
+/// Windows：调系统自带的 Windows PowerShell 5.1 用 System.Drawing 抓**主显示器**。
+///
+/// 不用 `xcap` / `image` 那套东西：这些 crate 会把整套图像编解码拖进包里，
+/// 而我们只要一张 PNG。PowerShell 是 Windows 10/11 自带的，无需额外安装。
+///
+/// 两个必须做的处理：
+/// 1. `SetProcessDPIAware()`：PowerShell 默认 DPI 不感知，在 125%/150% 缩放下
+///    `PrimaryScreen.Bounds` 给的是虚拟化的逻辑像素，拍出来比真实屏幕糊；
+///    设完之后拿到的是物理像素，前端按 naturalWidth / CSS 宽算比例即可对齐。
+/// 2. 只拍主屏（`Screen.PrimaryScreen`），不拍虚拟屏拼图 —— 覆盖窗只铺主屏，
+///    拍成多屏拼图会让框选坐标和图像完全对不上。
+#[cfg(target_os = "windows")]
 fn capture_png() -> Result<Vec<u8>, String> {
-    Err("截图目前只支持 macOS".into())
+    let path = std::env::temp_dir().join(format!(
+        "imgcmp-shot-{}-{}.png",
+        std::process::id(),
+        now_ms()
+    ));
+    // PowerShell 字符串用单引号包，路径里的单引号要写成两个
+    let quoted = path.to_string_lossy().replace('\'', "\'\'");
+    let script = format!(
+        r#"
+Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class DpiAware {{
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+}}
+'@
+[DpiAware]::SetProcessDPIAware() | Out-Null
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)
+$g = [System.Drawing.Graphics]::FromImage($bmp)
+$g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size)
+$g.Dispose()
+$bmp.Save('{0}', [System.Drawing.Imaging.ImageFormat]::Png)
+$bmp.Dispose()
+"#,
+        quoted
+    );
+
+    let out = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            &script,
+        ])
+        .output()
+        .map_err(|e| format!("调用 PowerShell 截屏失败: {e}"))?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let _ = std::fs::remove_file(&path);
+        return Err(if msg.is_empty() {
+            "Windows 截图失败（PowerShell 退出异常）".into()
+        } else {
+            format!("Windows 截图失败: {msg}")
+        });
+    }
+    read_capture(&path)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn capture_png() -> Result<Vec<u8>, String> {
+    Err("截图目前只支持 macOS 和 Windows".into())
 }
 
 /// 从 PNG 头里取宽高（IHDR 固定在第 16..24 字节，大端 u32）。

@@ -403,11 +403,11 @@
                         <button id="btn-shot-hotkey-reset" class="btn btn-ghost" title="回到 ⌥A（跟 Mac 版微信截图一致）">恢复默认</button>
                         <button id="btn-shot-now" class="btn" title="不按快捷键，直接开始框选">立即截一张</button>
                       </div>
-                      <p class="hint">
+                      <p class="hint" id="xfer-shot-hint">
                         按下快捷键整屏会变暗，拖一块区域，然后选：<strong>复制</strong>（粘到微信 / Word 就是图）、
                         <strong>保存</strong>、<strong>发到聊天</strong>（直接发给当前打开的那个会话）、
                         <strong>钉在桌面</strong>（变成一个可以拖着走的小浮窗，用来对着改东西）。
-                        第一次用 macOS 会问「屏幕录制」权限，允许之后要重开一次本应用才生效。
+                        <span id="xfer-shot-perm-hint">第一次用 macOS 会问「屏幕录制」权限，允许之后要重开一次本应用才生效。</span>
                       </p>
 
                       <!-- 本机接收：这几项与对比视图那几项存在同一份 prefs.json 里，

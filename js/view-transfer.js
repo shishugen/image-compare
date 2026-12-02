@@ -3997,6 +3997,19 @@ if (ui.btnStorageReveal) ui.btnStorageReveal.addEventListener("click", revealInb
 if (ui.btnInboxClean) ui.btnInboxClean.addEventListener("click", cleanInbox);
 if (ui.heartbeatSel) ui.heartbeatSel.addEventListener("change", chooseHeartbeat);
 
+/* 权限说明按平台切换：Windows 没有屏幕录制授权这一说，留着那句话只会让人去系统设置里白找 */
+if (!IS_MAC) {
+  const perm = el("xfer-shot-perm-hint");
+  if (perm) {
+    perm.textContent =
+      "Windows 不需要屏幕录制授权，按快捷键就能截；只截主显示器。如果公司电脑禁用了 PowerShell，会把报错原因原样显示出来。";
+  }
+  const reset = el("btn-shot-hotkey-reset");
+  if (reset) reset.title = "回到 Alt+A（跟微信截图一致）";
+  const shotBtn = el("btn-shot");
+  if (shotBtn) shotBtn.title = shotBtn.title.replace(/⌥A/g, "Alt+A");
+}
+
 /* 截图：工具栏那枚按钮与设置页里那三个控件 */
 if (ui.btnShot) ui.btnShot.addEventListener("click", beginShot);
 if (ui.btnShotNow) ui.btnShotNow.addEventListener("click", beginShot);
