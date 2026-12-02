@@ -3451,10 +3451,23 @@ async function onHotkeyKeydown(ev) {
 }
 
 async function beginShot() {
+  // 点下去到窗口出现之间要拍屏（Windows 上几十毫秒，mac 上一百来毫秒），
+  // 这段时间按钮必须有反馈，否则用户以为没点上又点好几次
+  const btns = [ui.btnShot, ui.btnShotNow].filter(Boolean);
+  const texts = btns.map((b) => b.textContent);
+  for (const b of btns) {
+    b.disabled = true;
+    b.textContent = "截图中…";
+  }
   try {
     await invoke("shot_begin");
   } catch (err) {
     toast(errText(err), "error");
+  } finally {
+    btns.forEach((b, i) => {
+      b.disabled = false;
+      b.textContent = texts[i];
+    });
   }
 }
 

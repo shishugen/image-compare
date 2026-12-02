@@ -138,8 +138,8 @@ mac-image-compare/
 │   │                       「清空聊天记录」就是 `clear_session()`（一次全量读 + 一次整体重写成去重后的最新态并补上
 │   │                       `hidden`，不删行、不动会话表、不动文件），存储统计与收件清理也在 `storage_stats()` / `inbox_cleanup()`
 │   │                       （走 `symlink_metadata`，即逻辑大小 —— 不为算体积把 iCloud 占位文件顺手唤下来，见第七节第 57 条）
-│   ├── src/shot.rs         截图：拍主屏（mac 走系统 screencapture，Windows 走 PowerShell +
-│   │                       System.Drawing + SetProcessDPIAware），PNG 头里读宽高，不引解码库；
+│   ├── src/shot.rs         截图：拍主屏（mac 走系统 screencapture；Windows 走进程内 GDI
+│   │                       BitBlt + GetDIBits + png 编码，不启子进程）；
 │   │                       全屏覆盖窗（无边框 + 置顶 + 抬到菜单栏之上）、钉图窗（按 label 记账、
 │   │                       pin_src / pin_resize / pin_close）、全局快捷键的注册/换键（先试注册再落盘，
 │   │                       失败回滚旧键）、macOS 屏幕录制权限的预检与主动申请（Windows 不需要）
@@ -1627,12 +1627,20 @@ kill %1; rm -rf "$SB"
     - **权限要主动问**：macOS 没给「屏幕录制」时，`screencapture` 给的是**桌面壁纸**（不含任何窗口），
       看上去像功能坏了。所以拍之前先 `CGPreflightScreenCaptureAccess`，没有再 `CGRequestScreenCaptureAccess`
       把系统那个框弹出来；仍然没有就返回一句带路径的人话，由主窗 toast 出去。
-    - **双平台拍屏，各不相同但口径一致**：mac 走 `screencapture -x -m -t png`；Windows 走
-      系统自带 Windows PowerShell 5.1 的 `System.Drawing` 抓 `Screen.PrimaryScreen.Bounds`，
-      先 `SetProcessDPIAware()` 再拍，否则 125%/150% 缩放下拿到的是虚拟化的逻辑像素（糊）；
+    - **双平台拍屏，各不相同但口径一致**：mac 走 `screencapture -x -m -t png`（子进程落
+      临时文件）；Windows 走**进程内 GDI**：`GetDC(None)` → `BitBlt(SRCCOPY|CAPTUREBLT)` →
+      `GetDIBits` 拿 BGRA → 换成 RGBA → `png` crate 编码，**全程不开子进程**。
       两边都**只拍主屏**，覆盖窗也只铺主屏 —— 拍成多屏拼图会让框选坐标和图像彻底对不上。
-      都不引 `image`/`xcap` 那套解码库，只需从 PNG 头读宽高。Windows 没有屏幕录制的 TCC，
-      不需要授权；但如果 PowerShell 被组策略禁用，命令会把 stderr 原文报出来，不静默失败。
+
+      Windows 这条路换过三次，值得记：
+      1. 第一版用 PowerShell + `System.Drawing`，冷启动 1~3 秒，用户点完按钮长时间没反应，
+         看着就像功能坏了（2026-12-02 用户实测反馈「点击立刻截图没反应」）；
+      2. `SetProcessDPIAware` 必须在拍之前调（现在用 `SetProcessDpiAwarenessContext`
+         的 per-monitor v2），否则 125%/150% 缩放下 `GetDeviceCaps` 给的是虚拟化后的
+         逻辑分辨率，截图既糊又缺一块；
+      3. **`GetDIBits` 要求位图没有被选进 DC**（MSDN 明写），所以 `BitBlt` 之后要先
+         `SelectObject(mem, old)` 还原，再取像素 —— 顺序反了会拿到全 0。
+      `png` / `flate2` 本来就在依赖树里（tauri 那条链带进来的），加直接依赖不增加编译量。
 
     - **标注（画笔 / 箭头 / 矩形）的坐标只有一套**：叠在选区上的 `#anno` 画布，**像素尺寸等于选区的原图像素**
       （内部按 `ratios()` 放大），CSS 尺寸等于选区逻辑尺寸。屏幕上看一笔 3px，导出到 2x 截图里就是 6px ——

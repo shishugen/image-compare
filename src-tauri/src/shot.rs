@@ -124,8 +124,9 @@ fn capture_png() -> Result<Vec<u8>, String> {
     read_capture(&path)
 }
 
-/// 两个平台都是「系统进程把 PNG 写到临时文件」，读文件、清临时文件、验 PNG 头
-/// 这一步完全共用，避免两边各写一份、改一处漏一处
+/// macOS 专用：`screencapture` 把 PNG 写到临时文件，这里读出来、清临时文件、
+/// 验 PNG 头。Windows 是进程内 GDI 出字节，用不上这个
+#[cfg(target_os = "macos")]
 fn read_capture(path: &std::path::Path) -> Result<Vec<u8>, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("读不到截图结果: {e}"))?;
     let _ = std::fs::remove_file(path);
@@ -135,70 +136,114 @@ fn read_capture(path: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Windows：调系统自带的 Windows PowerShell 5.1 用 System.Drawing 抓**主显示器**。
+/// Windows：用 GDI 在自己进程里直接抓主屏，再编成 PNG。
 ///
-/// 不用 `xcap` / `image` 那套东西：这些 crate 会把整套图像编解码拖进包里，
-/// 而我们只要一张 PNG。PowerShell 是 Windows 10/11 自带的，无需额外安装。
+/// 为什么不用 PowerShell（第一版就是那么写的）：那要多起一个进程，冷启动 1~3 秒，
+/// 用户点完「立即截一张」后长时间没反应，看着就像功能坏了；PowerShell 还可能被
+/// 组策略禁掉。GDI 这条路是纯进程内的，几十毫秒出图。
 ///
-/// 两个必须做的处理：
-/// 1. `SetProcessDPIAware()`：PowerShell 默认 DPI 不感知，在 125%/150% 缩放下
-///    `PrimaryScreen.Bounds` 给的是虚拟化的逻辑像素，拍出来比真实屏幕糊；
-///    设完之后拿到的是物理像素，前端按 naturalWidth / CSS 宽算比例即可对齐。
-/// 2. 只拍主屏（`Screen.PrimaryScreen`），不拍虚拟屏拼图 —— 覆盖窗只铺主屏，
-///    拍成多屏拼图会让框选坐标和图像完全对不上。
+/// `CAPTUREBLT`：把分层窗口（半透明覆盖层之类）也拍进来，不然某些窗口会缺。
+/// `biHeight = -h`：负数表示自上而下存，省掉一次整幅翻转。
 #[cfg(target_os = "windows")]
 fn capture_png() -> Result<Vec<u8>, String> {
-    let path = std::env::temp_dir().join(format!(
-        "imgcmp-shot-{}-{}.png",
-        std::process::id(),
-        now_ms()
-    ));
-    // PowerShell 字符串用单引号包，路径里的单引号要写成两个
-    let quoted = path.to_string_lossy().replace('\'', "\'\'");
-    let script = format!(
-        r#"
-Add-Type @'
-using System;
-using System.Runtime.InteropServices;
-public static class DpiAware {{
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-}}
-'@
-[DpiAware]::SetProcessDPIAware() | Out-Null
-Add-Type -AssemblyName System.Windows.Forms
-Add-Type -AssemblyName System.Drawing
-$b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-$bmp = New-Object System.Drawing.Bitmap($b.Width, $b.Height)
-$g = [System.Drawing.Graphics]::FromImage($bmp)
-$g.CopyFromScreen($b.X, $b.Y, 0, 0, $bmp.Size)
-$g.Dispose()
-$bmp.Save('{0}', [System.Drawing.Imaging.ImageFormat]::Png)
-$bmp.Dispose()
-"#,
-        quoted
-    );
+    use windows::Win32::UI::HiDpi::{
+        SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
+    use windows::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC,
+        GetDeviceCaps, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        CAPTUREBLT, DIB_RGB_COLORS, HORZRES, SRCCOPY, VERTRES,
+    };
 
-    let out = std::process::Command::new("powershell.exe")
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-WindowStyle",
-            "Hidden",
-            "-Command",
-            &script,
-        ])
-        .output()
-        .map_err(|e| format!("调用 PowerShell 截屏失败: {e}"))?;
-    if !out.status.success() {
-        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let _ = std::fs::remove_file(&path);
-        return Err(if msg.is_empty() {
-            "Windows 截图失败（PowerShell 退出异常）".into()
+    unsafe {
+        // 先确保进程按「每显示器 DPI 感知」跑：否则在 125%/150% 缩放下
+        // GetDeviceCaps 给的是虚拟化后的逻辑分辨率，截出来既糊又缺一块。
+        // 已经设过会返回 Err，忽略即可
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        // None = 整个主屏
+        let screen = GetDC(None);
+        if screen.is_invalid() {
+            return Err("拿不到屏幕 DC".into());
+        }
+        let w = GetDeviceCaps(Some(screen), HORZRES);
+        let h = GetDeviceCaps(Some(screen), VERTRES);
+        if w <= 0 || h <= 0 {
+            ReleaseDC(None, screen);
+            return Err("读不到主屏尺寸".into());
+        }
+
+        let mem = CreateCompatibleDC(Some(screen));
+        let bmp = CreateCompatibleBitmap(screen, w, h);
+        if mem.is_invalid() || bmp.is_invalid() {
+            if !bmp.is_invalid() {
+                let _ = DeleteObject(bmp.into());
+            }
+            if !mem.is_invalid() {
+                let _ = DeleteDC(mem);
+            }
+            ReleaseDC(None, screen);
+            return Err("创建兼容位图失败".into());
+        }
+        let old = SelectObject(mem, bmp.into());
+
+        let blt = BitBlt(mem, 0, 0, w, h, Some(screen), 0, 0, SRCCOPY | CAPTUREBLT);
+
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+        bi.bmiHeader.biWidth = w;
+        bi.bmiHeader.biHeight = -h;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB.0;
+
+        // GetDIBits 要求位图**没有**被选进 DC（MSDN 明确写了），
+        // 所以先把原来的位图还回去，再取像素。顺序反了在某些环境下会拿到全 0
+        SelectObject(mem, old);
+
+        let lines = if blt.is_ok() {
+            GetDIBits(
+                mem,
+                bmp,
+                0,
+                h as u32,
+                Some(rgba.as_mut_ptr() as *mut _),
+                &mut bi,
+                DIB_RGB_COLORS,
+            )
         } else {
-            format!("Windows 截图失败: {msg}")
-        });
+            0
+        };
+
+        let _ = DeleteObject(bmp.into());
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+
+        if lines == 0 {
+            return Err("抓屏失败（BitBlt / GetDIBits 没拿到像素）".into());
+        }
+
+        // GDI 给的是 BGRA，PNG 要 RGBA；alpha 统一拉满（桌面截图没有真正的透明）
+        for px in rgba.chunks_exact_mut(4) {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, w as u32, h as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc
+                .write_header()
+                .map_err(|e| format!("PNG 编码失败: {e}"))?;
+            writer
+                .write_image_data(&rgba)
+                .map_err(|e| format!("PNG 写入失败: {e}"))?;
+        }
+        Ok(out)
     }
-    read_capture(&path)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -217,6 +262,8 @@ fn png_size(b: &[u8]) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w, h))
 }
 
+/// macOS 临时文件命名用（Windows 走 GDI，不落临时文件）
+#[cfg(target_os = "macos")]
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
