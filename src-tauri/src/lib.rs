@@ -384,6 +384,8 @@ pub fn run() {
             shot::shot_take,
             shot::shot_begin,
             shot::shot_close,
+            shot::shot_hide,
+            shot::shot_show,
             shot::shot_store,
             shot::shot_pin,
             shot::pin_src,

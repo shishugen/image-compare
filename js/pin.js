@@ -119,4 +119,11 @@ window.addEventListener("mouseup", () => {
   resizing = null;
 });
 
+// 钉图窗也是无边框窗，键盘焦点不保证自动落到 WebView 上，
+// 否则 Esc 关不掉（用户反馈过 Windows 上「按 Esc 退不出来」）
+try {
+  document.body.tabIndex = -1;
+  document.body.focus?.();
+} catch (_) {}
+
 load();

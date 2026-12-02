@@ -395,8 +395,16 @@ async function act(kind) {
       await invoke("copy_as_file", { paths: [path] });
       await done("已复制到剪贴板");
     } else if (kind === "save") {
-      const saved = await invoke("save_path_as", { src: path });
-      // 取消保存对话框 → 停在覆盖窗上，用户还能换个动作，不算失败
+      // 覆盖窗置顶全屏，Windows 的原生「另存为」会被它压在下面 ——
+      // 用户看到的就是「点了保存，还在截图界面」。先藏起来给对话框让路。
+      await invoke("shot_hide").catch(() => {});
+      let saved = null;
+      try {
+        saved = await invoke("save_path_as", { src: path });
+      } finally {
+        // 用户在对话框里点了取消 / 或对话框出错：把框选与标注原样还给他
+        if (!saved) await invoke("shot_show").catch(() => {});
+      }
       if (!saved) {
         busy = false;
         setButtons(true);
@@ -418,6 +426,8 @@ async function act(kind) {
     }
   } catch (err) {
     console.error("[shot]", kind, err);
+    // 窗口可能正为对话框让路而藏着；不露回来就成了「界面消失又退不掉」
+    await invoke("shot_show").catch(() => {});
     showToast(errText(err));
     busy = false;
     setButtons(true);
@@ -449,18 +459,9 @@ async function done(text) {
 window.addEventListener("keydown", (ev) => {
   if (ev.key === "Escape") {
     ev.preventDefault();
-    // 三级退：先放笔，再收选区，最后才整窗退出 —— 误操作不用从头来
-    if (tool) {
-      selectTool(null);
-      return;
-    }
-    if (rect) {
-      rect = null;
-      resetStrokes();
-      paint();
-    } else {
-      invoke("shot_close").catch(() => {});
-    }
+    // 一次就退。之前做成「放笔 → 收选区 → 退出」三级，
+    // Windows 上反馈是按了 Esc 出不来 —— 微信截图也是一下就走，跟它对齐
+    invoke("shot_close").catch(() => {});
     return;
   }
   if (ev.key === "Enter") {
@@ -501,6 +502,12 @@ function undo() {
 
 /* ---------- 取图 ---------- */
 async function load() {
+  // 无边框覆盖窗在 Windows 上不保证 WebView 自动拿到键盘焦点，
+  // 没焦点时 Esc / Enter 一个都收不到（表现就是「按键没反应」）
+  try {
+    document.body.tabIndex = -1;
+    document.body.focus?.();
+  } catch (_) {}
   clearToast();
   rect = null;
   dragging = null;
@@ -576,8 +583,9 @@ $("btn-cancel").addEventListener("click", () => invoke("shot_close").catch(() =>
       display: cs ? cs.display : "none",
     };
     invoke("debug_log", { msg: "[shot] selfcheck " + JSON.stringify(info) }).catch(() => {});
-  } catch (err) {
-    invoke("debug_log", { msg: "[shot] selfcheck 失败: " + err }).catch(() => {});
+  } catch (_) {
+    // 浏览器预览模式没有后端，自检失败就静默 —— 别在 catch 里再调一次 invoke，
+    // 那会二次抛错，把整份脚本的后续绑定都打断
   }
 })();
 

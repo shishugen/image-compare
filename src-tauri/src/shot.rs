@@ -337,6 +337,30 @@ pub fn shot_close(app: tauri::AppHandle) {
     }
 }
 
+/// 临时藏起覆盖窗，但不销毁 —— 给「另存为」对话框让路。
+///
+/// 覆盖窗是置顶 + 全屏的，Windows 上原生保存对话框会被它整个压在下面：
+/// 用户点了「保存」却只看到截图界面还在，以为按钮没反应。藏起来而不是关掉，
+/// 是因为用户可能在对话框里点「取消」，那时还得把框选与标注原样还给他。
+#[tauri::command]
+pub fn shot_hide(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
+        let _ = w.hide();
+    }
+}
+
+#[tauri::command]
+pub fn shot_show(app: tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window(OVERLAY_LABEL) {
+        let _ = w.show();
+        let _ = w.set_focus();
+        // 让 WebView 重新拿到键盘焦点，否则从原生对话框回来后 Esc / 快捷键可能失灵
+        let _ = w.eval(
+            "document.body.tabIndex = -1; document.body.focus && document.body.focus();",
+        );
+    }
+}
+
 /// data URL → 原始字节。只认 image/png：前端 canvas 固定导出 PNG，
 /// 别的格式进来一律当脏数据拒掉，不猜
 fn decode_data_url(url: &str) -> Result<Vec<u8>, String> {
